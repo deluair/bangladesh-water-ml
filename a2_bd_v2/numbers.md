@@ -103,6 +103,6 @@ All numbers below are reproduced offline by `python3 a2_summary.py` directly fro
   - v2 fine-tuned (295 unique, 3-seed pooled): `tile / s1f11` **0.804 / 0.298**; `tile / imagenet` **0.800 / 0.301**; `date / s1f11` **0.807 / 0.298**; `date / imagenet` **0.809 / 0.292**.
   - v1 fine-tuned (61 chips, 3-seed pooled): `tile / s1f11` **0.819 / 0.315** vs `tile / imagenet` **0.821 / 0.173**; `date / s1f11` **0.827 / 0.284** vs `date / imagenet` **0.814 / 0.214**.
 * **Cluster-level paired t-tests on v2 (295 unique chips, `(I, U)` pooled within each held-out cluster):**
-  - Spatial MGRS tiles (`G = 27`): `s1f11` beats Otsu on **27 / 27** tiles (mean gain **+0.283**, `t = 10.34`, `p = 1.06e-10`); `s1f11` vs `imagenet` diff **-0.0007** (`t = -0.16`, `p = 0.875`).
-  - Acquisition dates (`G = 36`): `s1f11` beats Otsu on **34 / 36** dates (mean gain **+0.255**, `t = 8.53`, `p = 4.56e-10`); `s1f11` vs `imagenet` diff **-0.0054** (`t = -1.10`, `p = 0.281`).
+  - Spatial MGRS tiles (`G = 27`): `s1f11` beats Otsu on **27 / 27** tiles (mean gain **+0.283**, `t = 10.34`, `p = 1.06e-10`); `s1f11 − imagenet` diff **-0.0007** (`t = -0.16`, `p = 0.875`).
+  - Acquisition dates (`G = 36`): `s1f11` beats Otsu on **34 / 36** dates (mean gain **+0.255**, `t = 8.53`, `p = 4.56e-10`); `s1f11 − imagenet` diff **-0.0054** (`t = -1.10`, `p = 0.281`).
 * **Scan accounting (`scan_stats.json`):** In v1, `window_scan_count (1,021) = window_skips (943) + kept (78)` exactly (`diff = 0`). In v2, `window_scan_count (7,558) - (window_skips 6,855 + kept 358) = 345`, reflecting 345 valid low-water windows skipped after `MAX_TOTAL_LOW = 40` was reached (now explicitly logged as `cap_low` in `a2_bd/step2_chips.py`).

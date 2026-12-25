@@ -1,9 +1,14 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "bangladesh-water-ml"
 version = "0.2.0"
 description = "Open Sentinel-2 border-river verification and Sentinel-1 radar flood segmentation for Bangladesh"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Md Deluair Hossen" }]
 requires-python = ">=3.9"
 keywords = ["remote-sensing", "sentinel-1", "sentinel-2", "sar", "flood-mapping", "bangladesh", "hydrology"]
@@ -42,6 +47,16 @@ all = [
 [project.urls]
 Repository = "https://github.com/deluair/bangladesh-water-ml"
 Releases = "https://github.com/deluair/bangladesh-water-ml/releases"
+
+[tool.setuptools]
+py-modules = [
+    "a0_pilot",
+    "a1_border_water",
+    "a1_retry",
+    "a1_summary",
+    "a2_summary",
+]
+packages = []
 
 [tool.ruff]
 target-version = "py39"

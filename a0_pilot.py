@@ -47,8 +47,9 @@ def compute_ndwi_water_share(
     """Compute share of valid pixels within radius_m of chip center with NDWI > 0.
 
     Pixel coordinates are measured from the exact geometric center ``((h - 1) / 2, (w - 1) / 2)``
-    so circular masks are symmetric. Non-finite pixels and boundless fill pixels where both bands
-    are non-positive are excluded from the denominator.
+    so circular masks are symmetric. Non-finite pixels and pixels where either B03 or B08 is
+    non-positive (Sentinel-2 nodata fill) are excluded from the denominator so missing NIR pixels
+    can never yield false positive ``NDWI = +1``.
     """
     if res <= 0:
         raise ValueError(f"Pixel resolution must be positive, got {res}")
@@ -64,7 +65,7 @@ def compute_ndwi_water_share(
     yy, xx = np.mgrid[0:h, 0:w]
     cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
     in_radius = ((yy - cy) ** 2 + (xx - cx) ** 2) * (res**2) <= radius_m**2
-    valid = in_radius & np.isfinite(g) & np.isfinite(n) & ((g > 0) | (n > 0))
+    valid = in_radius & np.isfinite(g) & np.isfinite(n) & (g > 0) & (n > 0)
     if not valid.any():
         return 0.0
     ndwi = (g[valid] - n[valid]) / np.maximum(g[valid] + n[valid], 1.0)

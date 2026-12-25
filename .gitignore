@@ -2,6 +2,10 @@ a1_full.log
 a0_pilot_results.csv
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
 .ipynb_checkpoints/
 .pytest_cache/
 .ruff_cache/

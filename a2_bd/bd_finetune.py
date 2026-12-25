@@ -132,12 +132,19 @@ def compute_otsu_pooled_iou(xs: np.ndarray, ys: np.ndarray) -> float:
     return oi / ou if ou else float("nan")
 
 
+def validate_init(init: str) -> str:
+    """Validate encoder initialisation selector ('s1f11' or 'imagenet')."""
+    if init not in ("s1f11", "imagenet"):
+        raise ValueError(f"Unsupported INIT={init!r}; expected 's1f11' or 'imagenet'")
+    return init
+
+
 def main() -> None:
     import segmentation_models_pytorch as smp
 
     dev = select_device()
     split = os.environ.get("SPLIT", "tile")
-    init = os.environ.get("INIT", "s1f11")
+    init = validate_init(os.environ.get("INIT", "s1f11"))
     weights_dir = os.environ.get("WEIGHTS", "../models")
     data_dir = os.environ.get("DATA_DIR", ".")
 

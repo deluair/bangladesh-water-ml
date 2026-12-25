@@ -13,10 +13,11 @@ Every result below is derived directly from the public data, code, logs, and CSV
 
 Surface-water measurement is a first-order economic and food-security input in Bangladesh, where dry-season transboundary inflows sustain irrigated Boro paddy and monsoon flood extent governs Aman crop damage across the Ganges–Brahmaputra–Meghna delta:
 
+* **Seasonal rice production margin:** Final FY2025–26 clean rice production reached **41.11 million MT** (`41,105,900 MT`, `+1.17%` YoY), split between dry-season irrigated **Boro** (**21.04 million MT**, `51.2%` of total, `-1.33%` YoY) and monsoon **Aman** (**17.36 million MT**, `42.2%`, `+5.11%` YoY; Aus `2.71 million MT`, `-3.05%`; [BBS Agriculture Wing](https://bbs.gov.bd/pages/static-pages/6922e0f6933eb65569e29564), signed 2026-12-21, uploaded 2026-12-22, checked 2026-12-25).
 * **Agrarian output margin:** Official National Accounts put Bangladesh's real agricultural GDP growth at **2.78%** in FY2025–26 (provisional, vs 4.14% overall real GDP growth on a USD 501.07 billion economy), moderating to **1.73% YoY** in Q4 FY2025–26 (Apr–Jun 2026) ([BBS National Accounts](https://bbs.gov.bd/pages/static-pages/6922df6e933eb65569e21f3f), released June & October 2026, checked 2026-12-25).
 * **Food-security and price-stability margin:** As of 23 December 2026, public foodgrain stocks stood at **2.10 million MT** (including 1.78 million MT of rice), with Dhaka coarse rice trading at **BDT 45–52/kg** retail on 24 December 2026 ([MoFood](https://mofood.gov.bd/) / DAM & [FPMU](https://fpmu.mofood.gov.bd/), checked 2026-12-25) amid **7.97%** YoY national CPI inflation (**6.44%** food, **8.09%** rural; [BBS CPI Nov 2026](https://bbs.gov.bd/pages/static-pages/6922de7a933eb65569e1ae8f), released 2026-12-07, checked 2026-12-25).
 
-Open, calibration-audited satellite pipelines fill a public-data gap where transboundary river gauges are not publicly shared at fine spatial resolution and monsoon clouds blind optical flood sensors during peak inundation.
+Open, calibration-audited satellite pipelines fill a public-data gap where the Flood Forecasting & Warning Centre's dry-season weekly bulletin reports only **17 river stations** across 4 basins (with programmatic JSON endpoints returning HTTP 403; [FFWC](https://ffwc.gov.bd/), bulletin 2026-12-20, checked 2026-12-25), transboundary gauges are not shared at fine spatial resolution across 624 modelled border rivers, and monsoon clouds blind optical flood sensors during peak inundation.
 
 ---
 
@@ -123,8 +124,8 @@ Using 2-fold deterministic greedy-balanced splits grouped strictly by Sentinel-2
 | **High-water chips (`3–85%` water, `N = 264`)** — tile / date | **0.804 / 0.807** | **0.800 / 0.809** | 0.522 | Drives aggregate pooled IoU; both initialisations converge within `0.004`. |
 | **Low-water chips (`0.5–3%` water, `N = 31`)** — tile / date | **0.298 / 0.298** | **0.301 / 0.292** | **0.023** | Otsu suffers catastrophic unimodal histogram failure (`0.023`); fine-tuning delivers ~13× Otsu yet remains far below inundated performance. |
 | **Small-sample low-water check (v1, `N = 11`)** — tile / date | **0.315 / 0.284** | **0.173 / 0.214** | — | At ~30 chips/fold (v1), Sen1Floods11 pre-training helps substantially on sparse-water chips (`+0.142` tile); at v2 scale (~161 chips/fold), the advantage disappears. |
-| **Tile-clustered paired test (`G = 27` MGRS tiles)** | Beats Otsu **27 / 27** (`+0.283`, `t = 10.34`, `p = 1.1×10⁻¹⁰`) | vs S1F11: `-0.0007` (`t = -0.16`, `p = 0.875`) | — | Gains hold across 100% of spatial clusters; pre-training difference is statistically indistinguishable from zero. |
-| **Date-clustered paired test (`G = 36` dates)** | Beats Otsu **34 / 36** (`+0.255`, `t = 8.53`, `p = 4.6×10⁻¹⁰`) | vs S1F11: `-0.0054` (`t = -1.10`, `p = 0.281`) | — | Gains hold across 94.4% of temporal clusters; local calibration-matched labels dominate pre-training. |
+| **Tile-clustered paired test (`G = 27` MGRS tiles)** | Beats Otsu **27 / 27** (`+0.283`, `t = 10.34`, `p = 1.1×10⁻¹⁰`) | `ImageNet − S1F11`: `+0.0007` (`t = +0.16`, `p = 0.875`) | — | Gains hold across 100% of spatial clusters; pre-training difference is statistically indistinguishable from zero. |
+| **Date-clustered paired test (`G = 36` dates)** | Beats Otsu **34 / 36** (`+0.255`, `t = 8.53`, `p = 4.6×10⁻¹⁰`) | `ImageNet − S1F11`: `+0.0054` (`t = +1.10`, `p = 0.281`) | — | Gains hold across 94.4% of temporal clusters; local calibration-matched labels dominate pre-training. |
 
 ---
 
@@ -148,7 +149,7 @@ pip install -e ".[all,dev]"
 bash scripts/verify.sh
 ```
 
-Executes 6 deterministic gates: `py_compile`, `ruff check .`, the **31-test** `pytest` suite (`tests/`), both offline summary CLIs (`a1_summary.py` and `a2_summary.py`), a privacy/path/secret leak scan, and Markdown link + notebook-builder parity + zero-billable-workflow checks. When the active `python3` lacks the optional geospatial/ML packages, `scripts/verify.sh` automatically falls back to `uv run` if installed (zero repository mutation).
+Executes 6 deterministic gates: `py_compile`, `ruff check .`, the **32-test** `pytest` suite (`tests/`), both offline summary CLIs (`a1_summary.py` and `a2_summary.py`), a privacy/path/secret leak scan, and Markdown link + notebook-builder parity + zero-billable-workflow checks. When the active `python3` lacks the optional geospatial/ML packages, `scripts/verify.sh` automatically falls back to `uv run` if installed (zero repository mutation).
 
 ### 3. Reproduce every committed empirical table offline
 
@@ -208,7 +209,7 @@ CHECKSET=v2 python3 notebooks/a2/build_nb03.py
 | [`notebooks/02_flood_radar_unet.ipynb`](notebooks/02_flood_radar_unet.ipynb) | 3-seed Sen1Floods11 U-Net training & evaluation (built by [`notebooks/a2/build_nb.py`](notebooks/a2/build_nb.py)) |
 | [`notebooks/03_bangladesh_checkset_finetune.ipynb`](notebooks/03_bangladesh_checkset_finetune.ipynb) | Executed Colab L4 run on Bangladesh check set v1 (primary source for v1 zero-shot & L4 fine-tune metrics) |
 | [`notebooks/03b_bangladesh_checkset_v2_finetune.ipynb`](notebooks/03b_bangladesh_checkset_v2_finetune.ipynb) | Check set v2 notebook (built via `CHECKSET=v2 python3 notebooks/a2/build_nb03.py`) |
-| [`tests/`](tests/test_data_integrity.py) | Offline 31-test `pytest` unit & data-integrity suite (`test_border_rivers.py`, `test_radar_pipeline.py`, `test_data_integrity.py`) |
+| [`tests/`](tests/test_data_integrity.py) | Offline 32-test `pytest` unit & data-integrity suite (`test_border_rivers.py`, `test_radar_pipeline.py`, `test_data_integrity.py`) |
 | [`scripts/verify.sh`](scripts/verify.sh) | 6-stage local CI verification gate (syntax, Ruff lint, pytest, summary CLIs, leak scan, link/notebook/workflow checks) |
 
 ---
@@ -254,7 +255,7 @@ Model weights remain attached to release `v0.1.0`.
 * **HydroRIVERS v1.0**: Lehner & Grill (2013), *Hydrological Processes* 27(15): 2171–2186 (`hydrosheds.org`).
 * **JRC Global Surface Water**: Pekel et al. (2016), *Nature* 540: 418–422.
 * **Administrative boundaries**: BBS via OCHA HDX; geoBoundaries IND & MMR ADM0.
-* **Macroeconomic & food-security context**: Bangladesh Bureau of Statistics (BBS National Accounts FY2025–26p / Q4 FY26 & CPI Nov 2026) and Ministry of Food / DAM / FPMU (daily stock & Dhaka market price bulletins), primary portals verified 2026-12-25.
+* **Macroeconomic, agricultural & hydrological context**: Bangladesh Bureau of Statistics (BBS Agriculture Wing FY2025–26 final crop releases, National Accounts FY2025–26p / Q4 FY26 & CPI Nov 2026), Ministry of Food / DAM / FPMU (daily stock & Dhaka market price bulletins), and Flood Forecasting & Warning Centre (FFWC weekly dry-season bulletin), primary portals verified 2026-12-25.
 
 Code is MIT licensed ([`LICENSE`](LICENSE)). Derived weights and check-set tarballs carry the upstream Copernicus/Planetary Computer attribution terms.
 

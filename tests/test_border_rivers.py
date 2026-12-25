@@ -57,13 +57,18 @@ def test_a0_symmetry_nodata_and_validation() -> None:
     assert share_left == pytest.approx(0.5)
     assert share_left == share_right == share_top
 
-    # Boundless fill (0, 0) and NaN pixels must be excluded from the denominator, not dilute share
+    # Boundless fill (0, 0), missing-NIR (g > 0, n = 0), and NaN pixels must be excluded, never yielding fake NDWI=+1
     g_pad = np.full((30, 30), 2000.0, dtype="float32")
     n_pad = np.full((30, 30), 400.0, dtype="float32")
     g_pad[:, :15] = 0.0
     n_pad[:, :15] = 0.0
     g_pad[15, 15] = np.nan
     assert a0_pilot.compute_ndwi_water_share(g_pad, n_pad, res=10.0, radius_m=60.0) == 1.0
+
+    g_miss_nir = np.full((30, 30), 1200.0, dtype="float32")
+    n_miss_nir = np.full((30, 30), 2400.0, dtype="float32")
+    n_miss_nir[12:18, 12:18] = 0.0  # missing NIR inside center circle
+    assert a0_pilot.compute_ndwi_water_share(g_miss_nir, n_miss_nir, res=10.0, radius_m=60.0) == 0.0
 
     # Empty 2D chip returns 0.0; invalid inputs raise ValueError
     assert a0_pilot.compute_ndwi_water_share(np.empty((0, 0)), np.empty((0, 0)), res=10.0) == 0.0

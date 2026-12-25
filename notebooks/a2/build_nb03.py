@@ -58,7 +58,7 @@ Five times more chips than v1, so fine-tuning takes about five times longer than
 
 READING_V1 = """**Reading the result.** The Sen1Floods11 models transfer badly to Planetary Computer RTC chips over Bangladesh: the
 radar product is calibrated differently (gamma0 RTC, not the sigma0 GEE product Sen1Floods11 uses; over Bangladesh land
-it reads about 3.5 dB (VV) and 5 dB (VH) brighter) and the model leans on speckle texture. Otsu survives because a per-chip threshold
+it reads about 3.8 dB (VV) and 4.2 dB (VH) brighter in v1) and the model leans on speckle texture. Otsu survives because a per-chip threshold
 ignores calibration offsets. About 30 Bangladesh chips per fold are enough to lift the U-Net well past Otsu; whether the
 encoder starts from Sen1Floods11 or ImageNet changes the result by at most about 0.02, so the local labels do the work."""
 

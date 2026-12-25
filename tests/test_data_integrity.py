@@ -247,3 +247,20 @@ def test_scan_stats_and_table_mathematical_invariants() -> None:
         assert (df["unet_I"] >= 0).all() and (df["unet_U"] >= df["unet_I"]).all()
         assert (df["otsu_I"] >= 0).all() and (df["otsu_U"] >= df["otsu_I"]).all()
         assert not df["id"].duplicated().any()
+
+
+def test_pyproject_packaging_metadata() -> None:
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        tomllib = pytest.importorskip("tomli")
+
+    cfg = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert cfg["build-system"]["build-backend"] == "setuptools.build_meta"
+    assert cfg["project"]["license"] == "MIT"
+    assert cfg["project"]["license-files"] == ["LICENSE"]
+    py_modules = cfg["tool"]["setuptools"]["py-modules"]
+    assert py_modules, "py-modules must list top-level modules for flat-layout editable install"
+    for mod in py_modules:
+        assert (REPO_ROOT / f"{mod}.py").is_file(), f"Missing declared module: {mod}.py"
+    assert cfg["tool"]["setuptools"]["packages"] == []

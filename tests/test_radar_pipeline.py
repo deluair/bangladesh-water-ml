@@ -472,6 +472,12 @@ def test_bd_eval_resolve_chips_dir_and_iou_validation(tmp_path: Path) -> None:
 
 
 def test_bd_finetune_validation_determinism_and_loss_edge_cases() -> None:
+    # INIT validation fails fast on typos instead of silently loading s1f11 weights
+    assert bd_finetune.validate_init("s1f11") == "s1f11"
+    assert bd_finetune.validate_init("imagenet") == "imagenet"
+    with pytest.raises(ValueError, match="Unsupported INIT"):
+        bd_finetune.validate_init("s1f1")
+
     # Malformed chip IDs must fail fast in extract_group_key
     with pytest.raises(ValueError, match="Failed to extract"):
         bd_finetune.extract_group_key(pd.Series(["BAD_CHIP_ID"]), "tile")

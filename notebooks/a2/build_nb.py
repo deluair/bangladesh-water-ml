@@ -98,8 +98,8 @@ class DS(torch.utils.data.Dataset):
     def __getitem__(self, i):
         x, y = self.X[i].astype('float32'), self.Y[i].copy()
         if self.aug:
-            # radiometric robustness: Planetary Computer RTC (gamma0) chips over Bangladesh sit ~3.5 dB (VV) and
-            # ~5 dB (VH) brighter than Sen1Floods11's GEE sigma0, and a model without this collapsed there (IoU 0.01)
+            # radiometric robustness: Planetary Computer RTC (gamma0) land chips over Bangladesh sit ~3.5-3.8 dB (VV)
+            # and ~3.9-4.2 dB (VH) brighter than Sen1Floods11's GEE sigma0; without aug, zero-shot collapses (~0.05 IoU)
             med = np.median(x, axis=(1, 2), keepdims=True)
             x = (x - med) * np.random.uniform(0.75, 1.25, (2, 1, 1)) + med + np.random.uniform(-5, 5, (2, 1, 1))
             if np.random.rand() < 0.3:  # mild speckle smoothing, in linear power
