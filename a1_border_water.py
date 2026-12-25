@@ -67,16 +67,18 @@ def scene(
     catalog: pystac_client.Client | None = None,
 ):
     cat = catalog or get_catalog()
-    items = list(
-        cat.search(
+    items = [
+        i
+        for i in cat.search(
             collections=["sentinel-2-l2a"],
             intersects={"type": "Point", "coordinates": [lon, lat]},
             datetime=window,
             filter_lang="cql2-json",
             filter={"op": "<", "args": [{"property": "eo:cloud_cover"}, cloud]},
         ).items()
-    )
-    return min(items, key=lambda i: i.properties["eo:cloud_cover"]) if items else None
+        if i.properties.get("eo:cloud_cover") is not None and np.isfinite(float(i.properties["eo:cloud_cover"]))
+    ]
+    return min(items, key=lambda i: float(i.properties["eo:cloud_cover"])) if items else None
 
 
 def classify_crossing_chip(
@@ -103,8 +105,13 @@ def classify_crossing_chip(
         return "nodata", 0
 
     px_m = float(abs(transform.a))
-    if not np.isfinite(px_m) or px_m <= 0:
-        raise ValueError(f"Invalid pixel size in transform: {px_m}")
+    px_y = float(abs(transform.e))
+    if not np.isfinite(px_m) or px_m <= 0 or not np.isfinite(px_y) or px_y <= 0:
+        raise ValueError(f"Invalid pixel size in transform: ({px_m}, {px_y})")
+    if not np.isfinite(half_m) or half_m <= 0:
+        raise ValueError(f"half_m must be finite and positive, got {half_m}")
+    if not np.isfinite(search_m) or search_m <= 0:
+        raise ValueError(f"search_m must be finite and positive, got {search_m}")
 
     nodata = (g <= 0) | (n <= 0) | ~np.isfinite(g) | ~np.isfinite(n)
     if float(nodata.mean()) > 0.2:
@@ -197,7 +204,7 @@ def main() -> None:
     out.to_csv("a1_results.csv", index=True)
     for s in SEASONS:
         print(s, out[f"{s}_status"].value_counts().to_dict())
-    grp = pd.cut(out.gsw_max_occ, [-1, 9.99, 49.99, 100], labels=["<10", "10-49", ">=50"])
+    grp = pd.cut(out.gsw_max_occ, [-1, 10, 50, 101], right=False, labels=["<10", "10-49", ">=50"])
     print(
         out.assign(dry=out.dry_status.eq("confirmed"), monsoon=out.monsoon_status.eq("confirmed"))
         .groupby(grp, observed=True)[["dry", "monsoon"]]

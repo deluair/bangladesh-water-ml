@@ -80,7 +80,7 @@ def reindex_chips(
 
         valid_n = int((label != -1).sum())
         water_frac = float((label == 1).sum() / valid_n) if valid_n > 0 else float("nan")
-        nodata_frac = float((label == -1).sum() / label.size)
+        nodata_frac = float((label == -1).sum() / label.size) if label.size > 0 else float("nan")
         vv_finite = vv[np.isfinite(vv)]
         vh_finite = vh[np.isfinite(vh)]
         vv_mean_db = float(vv_finite.mean()) if vv_finite.size > 0 else float("nan")

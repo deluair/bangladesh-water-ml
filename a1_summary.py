@@ -13,13 +13,15 @@ def _safe_median(series: pd.Series) -> float:
 def summarize_a1(results_path: str = "a1_results.csv") -> dict:
     """Compute aggregate A1 crossing, river, JRC GSW, direction, Strahler, width, and division statistics."""
     d = pd.read_csv(results_path)
-    dry_errors = int(d.dry_status.fillna("").str.startswith("error").sum())
-    mon_errors = int(d.monsoon_status.fillna("").str.startswith("error").sum())
-    dry_nodata = int(d.dry_status.eq("nodata").sum())
-    mon_nodata = int(d.monsoon_status.eq("nodata").sum())
+    dry_status = d.dry_status.fillna("").astype(str)
+    mon_status = d.monsoon_status.fillna("").astype(str)
+    dry_errors = int(dry_status.str.startswith("error").sum())
+    mon_errors = int(mon_status.str.startswith("error").sum())
+    dry_nodata = int(dry_status.eq("nodata").sum())
+    mon_nodata = int(mon_status.eq("nodata").sum())
 
-    for s in ("dry", "monsoon"):
-        d[f"{s}_c"] = d[f"{s}_status"].eq("confirmed")
+    for s, st in (("dry", dry_status), ("monsoon", mon_status)):
+        d[f"{s}_c"] = st.eq("confirmed")
     d["both_c"] = d["dry_c"] & d["monsoon_c"]
     d["any_c"] = d["dry_c"] | d["monsoon_c"]
 
@@ -30,7 +32,7 @@ def summarize_a1(results_path: str = "a1_results.csv") -> dict:
         occ=("gsw_max_occ", "max"),
         up=("UPLAND_SKM", "max"),
     )
-    g["cls"] = pd.cut(g.occ, [-1, 9.999, 49.999, 101], labels=["<10", "10-49", ">=50"])
+    g["cls"] = pd.cut(g.occ, [-1, 10, 50, 101], right=False, labels=["<10", "10-49", ">=50"])
 
     direction_table = d.groupby("direction").agg(
         total=("HYRIV_ID", "count"),
@@ -38,7 +40,9 @@ def summarize_a1(results_path: str = "a1_results.csv") -> dict:
         monsoon_c=("monsoon_c", "sum"),
         either_c=("any_c", "sum"),
     )
-    direction_table["either_rate"] = (direction_table["either_c"] / direction_table["total"]).round(3)
+    direction_table["either_rate"] = direction_table["either_c"].div(
+        direction_table["total"].where(direction_table["total"] > 0)
+    ).round(3)
 
     strahler_table = d.groupby("ORD_STRA").agg(
         total=("HYRIV_ID", "count"),
@@ -46,7 +50,9 @@ def summarize_a1(results_path: str = "a1_results.csv") -> dict:
         monsoon_c=("monsoon_c", "sum"),
         either_c=("any_c", "sum"),
     )
-    strahler_table["either_rate"] = (strahler_table["either_c"] / strahler_table["total"]).round(3)
+    strahler_table["either_rate"] = strahler_table["either_c"].div(
+        strahler_table["total"].where(strahler_table["total"] > 0)
+    ).round(3)
 
     return {
         "crossings_total": len(d),

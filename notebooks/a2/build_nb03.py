@@ -147,7 +147,12 @@ def rd(p):
         return d.read()
 
 
-X = np.stack([np.nan_to_num(np.clip(rd(f'bd/chips/{i}_S1.tif').astype('float32'), -50, 5), nan=-50.0) for i in q.id])
+def prep_s1(a):
+    a = a.astype('float32')
+    return np.where(np.isfinite(a), np.clip(a, -50.0, 5.0), -50.0).astype('float32')
+
+
+X = np.stack([prep_s1(rd(f'bd/chips/{i}_S1.tif')) for i in q.id])
 Y = np.stack([rd(f'bd/chips/{i}_Label.tif')[0].astype('int64') for i in q.id])
 nrm = lambda x: (x - MU[:, None, None]) / SD[:, None, None]
 print(X.shape, 'water share of labelled pixels', round(float((Y == 1).sum() / (Y >= 0).sum()), 3))
@@ -169,13 +174,13 @@ def pooled(preds, idx):
         t = Y[i] == 1
         tot_i += (p & t & v).sum()
         tot_u += ((p | t) & v).sum()
-    return tot_i / tot_u
+    return tot_i / tot_u if tot_u else float('nan')
 
 
 oI = oU = 0
 for i in range(len(q)):
     vv = X[i][0]
-    v = (Y[i] >= 0) & (vv > -50)
+    v = (Y[i] >= 0) & np.isfinite(vv) & (vv > -50.0)
     t = Y[i] == 1
     vals = vv[v]
     if vals.size == 0:
@@ -184,7 +189,7 @@ for i in range(len(q)):
     po = (vv < th) & v
     oI += (po & t & v).sum()
     oU += ((po | t) & v).sum()
-OTSU = oI / oU
+OTSU = oI / oU if oU else float('nan')
 print(f'Otsu (per-chip VV threshold) pooled IoU {OTSU:.3f}')"""
         ),
         nbf.v4.new_code_cell(

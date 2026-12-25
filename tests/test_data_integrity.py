@@ -264,3 +264,63 @@ def test_pyproject_packaging_metadata() -> None:
     for mod in py_modules:
         assert (REPO_ROOT / f"{mod}.py").is_file(), f"Missing declared module: {mod}.py"
     assert cfg["tool"]["setuptools"]["packages"] == []
+
+
+def test_a2_summary_zero_union_guards_and_all_seed_fold_invariance() -> None:
+    """Summary helpers must handle U==0 safely, and every committed fine-tune CSV must keep folds identical across seeds."""
+    import numpy as np
+
+    import a2_summary
+
+    assert np.isnan(a2_summary._pooled_iou(pd.Series([0, 0]), pd.Series([0, 0])))
+    empty_stats = a2_summary._seed_pooled_stats(pd.DataFrame(columns=["seed", "I", "U"]))
+    assert empty_stats["per_seed"] == {} and np.isnan(empty_stats["mean"]) and np.isnan(empty_stats["sd"])
+
+    zero_u_df = pd.DataFrame([{"seed": 1, "I": 0, "U": 0}, {"seed": 2, "I": 5, "U": 10}])
+    zu_stats = a2_summary._seed_pooled_stats(zero_u_df)
+    assert np.isnan(zu_stats["per_seed"][1]) and zu_stats["per_seed"][2] == pytest.approx(0.5)
+    assert zu_stats["mean"] == pytest.approx(0.5)
+
+    for folder in ("a2_bd", "a2_bd_v2"):
+        for name in ("tile_s1f11", "date_s1f11", "tile_imagenet", "date_imagenet"):
+            df = pd.read_csv(REPO_ROOT / folder / f"bd_finetune_results_{name}.csv")
+            piv = df.pivot(index="id", columns="seed", values="fold")
+            assert sorted(piv.columns) == [1, 2, 20260927]
+            assert (piv.nunique(axis=1) == 1).all(), f"Fold assignment drifted across seeds in {folder}/{name}"
+
+
+def test_readme_primary_source_dec2026_benchmarks_and_counts() -> None:
+    """Verify internal arithmetic of Dec 2026 BBS/MoF benchmarks and exact A1/A2 counts cited in README.md."""
+    # BBS final FY2025-26 clean rice reconciliation (signed 2026-12-21, checked 2026-12-25)
+    aus_mt, aman_mt, boro_mt = 2_708_191, 17_358_980, 21_038_729
+    total_rice_mt = aus_mt + aman_mt + boro_mt
+    assert total_rice_mt == 41_105_900
+    assert round((total_rice_mt - 40_629_884) / 40_629_884 * 100, 2) == pytest.approx(1.17)
+    assert round(boro_mt / total_rice_mt * 100, 1) == pytest.approx(51.2)
+    assert round(aman_mt / total_rice_mt * 100, 1) == pytest.approx(42.2)
+
+    # MoF FY2026-27 climate budget adaptation reconciliation (checked 2026-12-25)
+    climate_fy27_cr = 51_746.16
+    climate_fy26_orig_cr = 41_208.97
+    adapt_fy27_cr = 21_869.01 + 12_660.19 + 4_376.75
+    assert adapt_fy27_cr == pytest.approx(38_905.95)
+    assert round((climate_fy27_cr - climate_fy26_orig_cr) / climate_fy26_orig_cr * 100, 2) == pytest.approx(25.57)
+    assert round(adapt_fy27_cr / climate_fy27_cr * 100, 2) == pytest.approx(75.19)
+    assert round((4_376.75 - 2_379.05) / 2_379.05 * 100, 2) == pytest.approx(83.97)
+
+    # Cross-check key headline counts and verified Dec 2026 figures in README.md
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for token in (
+        "1,675",
+        "624",
+        "41,105,900 MT",
+        "21.039 million MT",
+        "51,746.16 crore",
+        "38,905.95 crore",
+        "USD 230 billion",
+        "USD 488 million",
+        "17 river stations",
+        "16 rain gauges",
+        "40-test",
+    ):
+        assert token in readme, f"Expected verified token missing from README.md: {token}"

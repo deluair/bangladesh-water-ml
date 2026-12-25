@@ -48,12 +48,20 @@ def get_item(catalog: pystac_client.Client, collection: str, item_id: str):
 
 def grid_extent(minx: float, miny: float, maxx: float, maxy: float, pixel: float, pad_px: int = 8):
     """Snap bounds to the global pixel grid and pad, returning (transform, width, height)."""
+    if not all(math.isfinite(v) for v in (minx, miny, maxx, maxy, pixel)):
+        raise ValueError("Bounds and pixel size must be finite")
+    if pixel <= 0:
+        raise ValueError(f"Pixel size must be positive, got {pixel}")
+    if minx > maxx or miny > maxy:
+        raise ValueError(f"Inverted bounds: ({minx}, {miny}, {maxx}, {maxy})")
+    if pad_px < 0:
+        raise ValueError(f"pad_px must be non-negative, got {pad_px}")
     x0 = math.floor(minx / pixel) * pixel - pad_px * pixel
     y1 = math.ceil(maxy / pixel) * pixel + pad_px * pixel
     x1 = math.ceil(maxx / pixel) * pixel + pad_px * pixel
     y0 = math.floor(miny / pixel) * pixel - pad_px * pixel
-    width = round((x1 - x0) / pixel)
-    height = round((y1 - y0) / pixel)
+    width = max(1, round((x1 - x0) / pixel))
+    height = max(1, round((y1 - y0) / pixel))
     transform = from_origin(x0, y1, pixel, pixel)
     return transform, width, height
 
@@ -89,10 +97,16 @@ def build_chip_arrays(
     vh: np.ndarray,
 ) -> dict:
     """Compute S1 dB bands, MNDWI/SCL water labels (-1/0/1), quality flags, and band tier."""
+    # Cast to float32 up front so native uint16 Sentinel-2 bands never underflow on (b03 - b11).
+    b02, b03, b04, b08, b11, scl, vv, vh = (
+        np.asarray(arr, dtype="float32") for arr in (b02, b03, b04, b08, b11, scl, vv, vh)
+    )
     bands = (b02, b03, b04, b08, b11, scl, vv, vh)
-    ref_shape = np.asarray(b02).shape
-    if len(ref_shape) != 2 or any(np.asarray(arr).shape != ref_shape for arr in bands):
-        raise ValueError(f"All chip arrays must share one 2D shape; got {[np.asarray(a).shape for a in bands]}")
+    ref_shape = b02.shape
+    if len(ref_shape) != 2 or any(arr.shape != ref_shape for arr in bands):
+        raise ValueError(f"All chip arrays must share one 2D shape; got {[a.shape for a in bands]}")
+    if ref_shape[0] == 0 or ref_shape[1] == 0:
+        raise ValueError(f"Chip arrays must be non-empty, got shape {ref_shape}")
 
     s2_nodata = (
         (b02 <= 0)

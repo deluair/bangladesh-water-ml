@@ -13,6 +13,7 @@ from skimage.filters import threshold_otsu
 # Train-split statistics from the Sen1Floods11 hand-labelled Colab run (notebook 02)
 MU = np.array([-11.188685, -17.898247], dtype="float32")
 SD = np.array([6.83887, 6.5755134], dtype="float32")
+EVAL_COLUMNS = ["id", "water_frac", "unet_iou", "otsu_iou", "unet_I", "unet_U", "otsu_I", "otsu_U"]
 
 
 def load_eval_ids(qc_csv: str) -> list[str]:
@@ -33,8 +34,9 @@ def resolve_chips_dir(qc_csv: str) -> str:
 
 
 def preprocess_s1(arr: np.ndarray) -> np.ndarray:
-    """Clip Sentinel-1 VV/VH dB array to [-50, 5] and fill NaNs with -50.0."""
-    return np.nan_to_num(np.clip(arr.astype("float32"), -50.0, 5.0), nan=-50.0)
+    """Clip finite Sentinel-1 VV/VH dB values to [-50, 5] and map non-finite values to -50.0."""
+    a = np.asarray(arr, dtype="float32")
+    return np.where(np.isfinite(a), np.clip(a, -50.0, 5.0), -50.0).astype("float32")
 
 
 def normalize_s1(x: np.ndarray) -> np.ndarray:
@@ -117,7 +119,7 @@ def main() -> None:
             }
         )
 
-    r = pd.DataFrame(rows)
+    r = pd.DataFrame(rows, columns=EVAL_COLUMNS)
     r.to_csv(out_csv, index=False)
     pooled_u = tot_i / tot_u if tot_u else float("nan")
     pooled_o = otsu_i / otsu_u if otsu_u else float("nan")

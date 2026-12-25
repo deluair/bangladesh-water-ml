@@ -514,3 +514,77 @@ def test_bd_finetune_validation_determinism_and_loss_edge_cases() -> None:
     assert float(bd_finetune.loss_fn(lg2, torch.full((1, 4, 4), 2, dtype=torch.int64))) == pytest.approx(
         float(bd_finetune.loss_fn(lg2, torch.zeros((1, 4, 4), dtype=torch.int64)))
     )
+
+
+def test_step2_uint16_bands_no_underflow_empty_and_grid_extent_guards() -> None:
+    """Native uint16 Sentinel-2 bands must never underflow in (b03 - b11), and empty/bad extents must fail fast."""
+    shape = (32, 32)
+    b02 = np.full(shape, 500, dtype=np.uint16)
+    b03 = np.full(shape, 500, dtype=np.uint16)
+    b04 = np.full(shape, 500, dtype=np.uint16)
+    b08 = np.full(shape, 2000, dtype=np.uint16)
+    b11 = np.full(shape, 1500, dtype=np.uint16)
+    scl = np.full(shape, 4, dtype=np.uint8)
+    vv = np.full(shape, 0.1, dtype="float32")
+    vh = np.full(shape, 0.03, dtype="float32")
+
+    # Dry land (b03 < b11) in uint16 must yield 0.0 water_frac, NOT wrap around to 1.0
+    dry_res = step2_chips.build_chip_arrays(b02, b03, b04, b08, b11, scl, vv, vh)
+    assert dry_res["skip_reason"] == "water_frac_out_of_range"
+    assert dry_res["water_frac"] == 0.0
+
+    # Empty 2D chip must fail fast instead of triggering 0/0 RuntimeWarnings
+    e0 = np.empty((0, 0), dtype="float32")
+    with pytest.raises(ValueError, match="non-empty"):
+        step2_chips.build_chip_arrays(e0, e0, e0, e0, e0, e0, e0, e0)
+
+    # Degenerate grid_extent arguments must raise ValueError instead of negative dimensions
+    with pytest.raises(ValueError, match="Inverted bounds"):
+        step2_chips.grid_extent(91.0, 24.0, 90.0, 23.0, 0.001, pad_px=0)
+    with pytest.raises(ValueError, match="positive"):
+        step2_chips.grid_extent(90.0, 23.0, 91.0, 24.0, 0.0)
+    with pytest.raises(ValueError, match="non-negative"):
+        step2_chips.grid_extent(90.0, 23.0, 91.0, 24.0, 0.001, pad_px=-1)
+    with pytest.raises(ValueError, match="finite"):
+        step2_chips.grid_extent(float("nan"), 23.0, 91.0, 24.0, 0.001)
+
+
+def test_s1_preprocess_and_otsu_inf_safety() -> None:
+    """Both preprocess_s1 helpers must map +inf/-inf/NaN to -50.0, and Otsu must ignore +inf cleanly."""
+    raw = np.array([[[np.inf, -np.inf], [np.nan, -12.0]], [[10.0, -80.0], [0.0, -18.0]]], dtype="float32")
+    expected = np.array([[[-50.0, -50.0], [-50.0, -12.0]], [[5.0, -50.0], [0.0, -18.0]]], dtype="float32")
+    np.testing.assert_array_equal(bd_eval.preprocess_s1(raw), expected)
+    np.testing.assert_array_equal(bd_finetune.preprocess_s1(raw), expected)
+
+    # compute_otsu_pooled_iou must ignore +inf without crashing threshold_otsu
+    xs = np.full((1, 2, 16, 16), -6.0, dtype="float32")
+    xs[0, 0, :8, :] = -20.0
+    xs[0, 0, 0, 0] = np.inf
+    ys = np.zeros((1, 16, 16), dtype="int64")
+    ys[0, :8, :] = 1
+    iou = bd_finetune.compute_otsu_pooled_iou(xs, ys)
+    assert iou == pytest.approx(1.0)
+
+    # All-masked labels yield NaN; mismatched sample counts raise ValueError
+    assert np.isnan(bd_finetune.compute_otsu_pooled_iou(xs, np.full_like(ys, -1)))
+    with pytest.raises(ValueError, match="Mismatched sample counts"):
+        bd_finetune.compute_otsu_pooled_iou(xs, np.zeros((2, 16, 16), dtype="int64"))
+
+
+def test_step2c_dedupe_rejects_exact_duplicate_ids_and_step3_stretch_guards() -> None:
+    """Duplicate identical QC-kept IDs must raise ValueError rather than dropping both copies."""
+    dup_df = pd.DataFrame(
+        [
+            {"id": "BD_20231016_S2B_MSIL2A_20231016T043749_R033_T45RYJ_20241108T183400_0", "decision": "keep"},
+            {"id": "BD_20231016_S2B_MSIL2A_20231016T043749_R033_T45RYJ_20241108T183400_0", "decision": "keep"},
+        ]
+    )
+    with pytest.raises(ValueError, match="Duplicate QC-kept chip IDs"):
+        step2c_dedupe.find_reprocessed_duplicates(dup_df)
+
+    # stretch handles uint16 cleanly without unsigned underflow and rejects invalid percentile bounds
+    u16 = np.array([[100, 500], [1000, 2000]], dtype=np.uint16)
+    stretched = step3_qc.stretch(u16, lo=0, hi=100)
+    assert stretched.dtype == np.uint8 and stretched[0, 0] == 0 and stretched[1, 1] == 255
+    with pytest.raises(ValueError, match="Percentile bounds"):
+        step3_qc.stretch(u16, lo=90, hi=10)

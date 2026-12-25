@@ -80,6 +80,12 @@ def read_tif(path: str) -> np.ndarray:
         return ds.read()
 
 
+def preprocess_s1(arr: np.ndarray) -> np.ndarray:
+    """Clip finite Sentinel-1 VV/VH dB values to [-50, 5] and map non-finite values to -50.0."""
+    a = np.asarray(arr, dtype="float32")
+    return np.where(np.isfinite(a), np.clip(a, -50.0, 5.0), -50.0).astype("float32")
+
+
 def normalize_s1(x: np.ndarray) -> np.ndarray:
     return (x - MU[:, None, None]) / SD[:, None, None]
 
@@ -116,11 +122,13 @@ def load_state_dict_safe(weights_path: str):
 
 
 def compute_otsu_pooled_iou(xs: np.ndarray, ys: np.ndarray) -> float:
-    """Compute pooled Otsu baseline IoU over VV pixels (> -50 dB, label >= 0)."""
+    """Compute pooled Otsu baseline IoU over finite VV pixels (> -50 dB, label >= 0)."""
+    if len(xs) != len(ys):
+        raise ValueError(f"Mismatched sample counts: {len(xs)} vs {len(ys)}")
     oi = ou = 0
     for i in range(len(xs)):
         x, y = xs[i][0], ys[i]
-        v = (y >= 0) & (x > -50)
+        v = (y >= 0) & np.isfinite(x) & (x > -50.0)
         t = y == 1
         vals = x[v]
         if vals.size == 0:
@@ -149,6 +157,8 @@ def main() -> None:
     data_dir = os.environ.get("DATA_DIR", ".")
 
     q = load_kept_frame(os.path.join(data_dir, "qc_decisions.csv"))
+    if q.empty:
+        raise ValueError(f"No QC-kept chips found in {data_dir}")
     q["group"] = extract_group_key(q.id, split)
     q["fold"] = assign_greedy_folds(q["group"], n_folds=2)
     n_groups = int(q["group"].nunique())
@@ -166,15 +176,7 @@ def main() -> None:
     )
 
     chips_dir = os.path.join(data_dir, "chips")
-    xs = np.stack(
-        [
-            np.nan_to_num(
-                np.clip(read_tif(os.path.join(chips_dir, f"{i}_S1.tif")).astype("float32"), -50, 5),
-                nan=-50.0,
-            )
-            for i in q.id
-        ]
-    )
+    xs = np.stack([preprocess_s1(read_tif(os.path.join(chips_dir, f"{i}_S1.tif"))) for i in q.id])
     ys = np.stack([read_tif(os.path.join(chips_dir, f"{i}_Label.tif"))[0].astype("int64") for i in q.id])
 
     def predict(model, idx):
@@ -230,7 +232,7 @@ def main() -> None:
     r.to_csv(f"bd_finetune_results_{split}_{init}.csv", index=False)
     otsu_iou = compute_otsu_pooled_iou(xs, ys)
     totals = r.groupby("seed")[["I", "U"]].sum()
-    per = totals["I"] / totals["U"]
+    per = totals["I"].div(totals["U"].where(totals["U"] > 0))
     print(f"pooled IoU per seed (all {len(q)} chips, each scored out-of-{split}):", per.round(3).to_dict())
     print(f"fine-tuned U-Net mean {per.mean():.3f} sd {per.std():.3f} | Otsu {otsu_iou:.3f}")
 

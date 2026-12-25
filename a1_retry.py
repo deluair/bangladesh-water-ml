@@ -11,7 +11,7 @@ SEASON_FIELDS = ("status", "width_m", "scene", "cloud")
 
 
 def _season_needs_retry(series: pd.Series, include_nodata: bool = False) -> pd.Series:
-    s = series.fillna("")
+    s = series.fillna("").astype(str)
     mask = s.str.startswith("error")
     if include_nodata:
         mask = mask | s.eq("nodata")
@@ -39,6 +39,15 @@ def retry_results(
     if len(bad_idx) == 0:
         print("No rows require retry.")
         return out
+    for season in a1.SEASONS:
+        for field in ("status", "scene"):
+            col = f"{season}_{field}"
+            if col in out.columns:
+                out[col] = out[col].astype("object")
+        for field in ("width_m", "cloud"):
+            col = f"{season}_{field}"
+            if col in out.columns:
+                out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
     c = pd.read_csv(crossings_path).loc[bad_idx]
     border, bd = a1.load_border(raw_dir)
     for r in c.itertuples():

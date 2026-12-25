@@ -37,6 +37,11 @@ def find_reprocessed_duplicates(qc_df: pd.DataFrame) -> tuple[pd.DataFrame, dict
             "final_size": 0,
         }
 
+    dup_mask = kept["id"].duplicated()
+    if dup_mask.any():
+        dups = kept.loc[dup_mask, "id"].unique().tolist()[:5]
+        raise ValueError(f"Duplicate QC-kept chip IDs detected: {dups}")
+
     parts = kept.id.astype(str).str.split("_")
     bad_mask = parts.str.len() != 9
     if bad_mask.any():

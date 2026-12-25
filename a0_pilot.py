@@ -51,10 +51,10 @@ def compute_ndwi_water_share(
     non-positive (Sentinel-2 nodata fill) are excluded from the denominator so missing NIR pixels
     can never yield false positive ``NDWI = +1``.
     """
-    if res <= 0:
-        raise ValueError(f"Pixel resolution must be positive, got {res}")
-    if radius_m < 0:
-        raise ValueError(f"Radius must be non-negative, got {radius_m}")
+    if not np.isfinite(res) or res <= 0:
+        raise ValueError(f"Pixel resolution must be finite and positive, got {res}")
+    if not np.isfinite(radius_m) or radius_m < 0:
+        raise ValueError(f"Radius must be finite and non-negative, got {radius_m}")
     g = np.asarray(green, dtype="float32")
     n = np.asarray(nir, dtype="float32")
     if g.shape != n.shape or g.ndim != 2:
@@ -88,17 +88,19 @@ def water_share(
     catalog: pystac_client.Client | None = None,
 ) -> dict:
     cat = catalog or get_catalog()
-    items = list(
-        cat.search(
+    items = [
+        i
+        for i in cat.search(
             collections=["sentinel-2-l2a"],
             intersects={"type": "Point", "coordinates": [lon, lat]},
             datetime=window,
             query={"eo:cloud_cover": {"lt": cloud}},
         ).items()
-    )
+        if i.properties.get("eo:cloud_cover") is not None and np.isfinite(float(i.properties["eo:cloud_cover"]))
+    ]
     if not items:
         return {"scene": None, "cloud": None, "water_share": None}
-    it = min(items, key=lambda i: i.properties["eo:cloud_cover"])
+    it = min(items, key=lambda i: float(i.properties["eo:cloud_cover"]))
     g, res = chip(it, "B03", lon, lat)
     n, _ = chip(it, "B08", lon, lat)
     return {
@@ -143,7 +145,7 @@ def main(n: int = 20, csv_path: str | None = None) -> None:
     out.to_csv("a0_pilot_results.csv", index=False)
     print(
         out.groupby(
-            pd.cut(out.gsw_max_occ, [-1, 9.99, 49.99, 100], labels=["<10", "10-49", ">=50"]),
+            pd.cut(out.gsw_max_occ, [-1, 10, 50, 101], right=False, labels=["<10", "10-49", ">=50"]),
             observed=True,
         )[["dry_water", "monsoon_water"]]
         .mean()

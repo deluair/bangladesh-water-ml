@@ -32,12 +32,14 @@ def _pooled_iou(inter: pd.Series, union: pd.Series) -> float:
 
 
 def _seed_pooled_stats(df: pd.DataFrame) -> dict:
+    if df.empty:
+        return {"per_seed": {}, "mean": float("nan"), "sd": float("nan")}
     totals = df.groupby("seed")[["I", "U"]].sum()
-    per_seed = totals["I"] / totals["U"]
+    per_seed = totals["I"].div(totals["U"].where(totals["U"] > 0))
     return {
         "per_seed": {int(k): float(v) for k, v in per_seed.items()},
         "mean": float(per_seed.mean()),
-        "sd": float(per_seed.std(ddof=1)),
+        "sd": float(per_seed.std(ddof=1)) if len(per_seed) >= 2 else float("nan"),
     }
 
 
@@ -99,8 +101,8 @@ def summarize_a2(repo_root: str | Path = ".") -> dict:
         v2_zero_shot[key] = {
             "pooled_295": _pooled_iou(f.unet_I, f.unet_U),
             "pooled_323": _pooled_iou(df.unet_I, df.unet_U),
-            "chip_mean_295": float((f.unet_I / f.unet_U).mean()),
-            "chip_mean_323": float((df.unet_I / df.unet_U).mean()),
+            "chip_mean_295": float(f.unet_I.div(f.unet_U.where(f.unet_U > 0)).mean()),
+            "chip_mean_323": float(df.unet_I.div(df.unet_U.where(df.unet_U > 0)).mean()),
         }
         otsu_295 = _pooled_iou(f.otsu_I, f.otsu_U)
         otsu_323 = _pooled_iou(df.otsu_I, df.otsu_U)
@@ -122,8 +124,13 @@ def summarize_a2(repo_root: str | Path = ".") -> dict:
     v2_frames: dict[str, pd.DataFrame] = {}
     for name in FINETUNE_VARIANTS:
         df = pd.read_csv(v2_dir / f"bd_finetune_results_{name}.csv")
-        fold_map = df[df.seed == 1].set_index("id")["fold"]
-        twin_same_fold = int(sum(fold_map[r.id] == fold_map[r.kept_twin_id] for _, r in dd2_df.iterrows()))
+        twin_same_by_seed = {}
+        for sd in sorted(df.seed.unique()):
+            fold_map = df[df.seed == sd].set_index("id")["fold"]
+            twin_same_by_seed[int(sd)] = int(
+                sum(fold_map[r.id] == fold_map[r.kept_twin_id] for _, r in dd2_df.iterrows())
+            )
+        twin_same_fold = min(twin_same_by_seed.values()) if twin_same_by_seed else 0
         f = df[~df.id.isin(dropped2)].copy()
         v2_frames[name] = f
         m = f.merge(idx2[["id", "band"]], on="id")
@@ -151,13 +158,13 @@ def summarize_a2(repo_root: str | Path = ".") -> dict:
         img["cluster"] = img.id.str.extract(pattern)[0]
 
         s1_cl = s1f.groupby("cluster")[["I", "U"]].sum()
-        s1_iou = s1_cl["I"] / s1_cl["U"]
+        s1_iou = s1_cl["I"].div(s1_cl["U"].where(s1_cl["U"] > 0))
         im_cl = img.groupby("cluster")[["I", "U"]].sum()
-        im_iou = im_cl["I"] / im_cl["U"]
+        im_iou = im_cl["I"].div(im_cl["U"].where(im_cl["U"] > 0))
         ot_cl = ev2_cl.groupby(split)[["otsu_I", "otsu_U"]].sum()
-        ot_iou = ot_cl["otsu_I"] / ot_cl["otsu_U"]
+        ot_iou = ot_cl["otsu_I"].div(ot_cl["otsu_U"].where(ot_cl["otsu_U"] > 0))
 
-        common = s1_iou.index.intersection(ot_iou.index).intersection(im_iou.index)
+        common = s1_iou.dropna().index.intersection(ot_iou.dropna().index).intersection(im_iou.dropna().index)
         t_otsu = stats.ttest_rel(s1_iou.loc[common], ot_iou.loc[common])
         t_init = stats.ttest_rel(s1_iou.loc[common], im_iou.loc[common])
         cluster_tests[split] = {

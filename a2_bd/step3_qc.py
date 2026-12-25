@@ -14,13 +14,16 @@ LABEL_W = 140
 
 
 def stretch(arr: np.ndarray, lo: float = 2, hi: float = 98) -> np.ndarray:
-    valid = arr[np.isfinite(arr)]
+    if not (0 <= lo <= hi <= 100):
+        raise ValueError(f"Percentile bounds must satisfy 0 <= lo <= hi <= 100, got ({lo}, {hi})")
+    a = np.asarray(arr, dtype="float32")
+    valid = a[np.isfinite(a)]
     if valid.size == 0:
-        return np.zeros_like(arr, dtype="uint8")
+        return np.zeros(a.shape, dtype="uint8")
     p_lo, p_hi = np.percentile(valid, [lo, hi])
     if p_hi <= p_lo:
-        p_hi = p_lo + 1
-    out = np.clip((arr - p_lo) / (p_hi - p_lo), 0, 1)
+        p_hi = p_lo + 1.0
+    out = np.clip((a - p_lo) / (p_hi - p_lo), 0, 1)
     out = np.nan_to_num(out, nan=0.0)
     return (out * 255).astype("uint8")
 
@@ -31,7 +34,8 @@ def to_img(r: np.ndarray, g: np.ndarray, b: np.ndarray, size: int = PANEL) -> Im
 
 
 def vv_gray(vv_db: np.ndarray, size: int = PANEL) -> Image.Image:
-    a = np.clip((vv_db - (-25)) / (0 - (-25)), 0, 1)
+    v = np.asarray(vv_db, dtype="float32")
+    a = np.clip((v - (-25.0)) / (0.0 - (-25.0)), 0, 1)
     a = np.nan_to_num(a, nan=0.0)
     g = (a * 255).astype("uint8")
     return Image.fromarray(np.stack([g, g, g], axis=-1)).resize((size, size), Image.BILINEAR)

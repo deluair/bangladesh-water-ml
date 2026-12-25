@@ -286,3 +286,96 @@ def test_a1_summary_matches_committed_results() -> None:
     assert int(s["gsw_table"].loc[">=50", ("anyc", "count")]) == 87
     assert int(s["gsw_table"].loc["<10", ("anyc", "sum")]) == 21
     assert int(s["gsw_table"].loc["<10", ("anyc", "count")]) == 434
+
+
+def test_a0_nan_inf_parameter_rejection_and_missing_cloud_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NaN/Inf geometry arguments must fail fast, and STAC items missing eo:cloud_cover must be skipped."""
+    from types import SimpleNamespace
+
+    g = np.full((10, 10), 2000.0, dtype="float32")
+    n = np.full((10, 10), 500.0, dtype="float32")
+    for bad_res in (float("nan"), float("inf"), -float("inf"), -10.0):
+        with pytest.raises(ValueError, match="finite and positive"):
+            a0_pilot.compute_ndwi_water_share(g, n, res=bad_res)
+    for bad_radius in (float("nan"), float("inf"), -float("inf"), -0.1):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            a0_pilot.compute_ndwi_water_share(g, n, res=10.0, radius_m=bad_radius)
+
+    items = [
+        SimpleNamespace(id="S2_NO_CLOUD", properties={"eo:cloud_cover": None}),
+        SimpleNamespace(id="S2_VALID", properties={"eo:cloud_cover": 4.2}),
+    ]
+    fake_cat = SimpleNamespace(search=lambda **_kw: SimpleNamespace(items=lambda: iter(items)))
+    monkeypatch.setattr(a0_pilot, "chip", lambda _it, band, _lon, _lat: (g if band == "B03" else n, 10.0))
+    res = a0_pilot.water_share(90.0, 25.0, "2024-01-01/2024-03-31", 10, catalog=fake_cat)
+    assert res == {"scene": "S2_VALID", "cloud": 4.2, "water_share": 1.0}
+
+
+def test_a1_classify_invalid_geometry_params_and_missing_cloud_scene() -> None:
+    """Invalid transform/window parameters must raise ValueError, and scene() must skip None cloud cover."""
+    from types import SimpleNamespace
+
+    transform, center, border, bd = _synthetic_chip_grid()
+    g = np.full((20, 20), 600.0, dtype="float32")
+    n = np.full((20, 20), 2200.0, dtype="float32")
+
+    for bad_half in (0.0, -50.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="half_m"):
+            a1_border_water.classify_crossing_chip(g, n, transform, border, bd, center, half_m=bad_half)
+    for bad_search in (0.0, -10.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="search_m"):
+            a1_border_water.classify_crossing_chip(g, n, transform, border, bd, center, search_m=bad_search)
+    bad_tr = from_origin(0.0, 1000.0, 10.0, 0.0)
+    with pytest.raises(ValueError, match="Invalid pixel size"):
+        a1_border_water.classify_crossing_chip(g, n, bad_tr, border, bd, center)
+
+    items = [
+        SimpleNamespace(id="S2_NONE_CC", properties={}),
+        SimpleNamespace(id="S2_BEST", properties={"eo:cloud_cover": 3.5}),
+        SimpleNamespace(id="S2_CLOUDY", properties={"eo:cloud_cover": 9.1}),
+    ]
+    fake_cat = SimpleNamespace(search=lambda **_kw: SimpleNamespace(items=lambda: iter(items)))
+    picked = a1_border_water.scene(90.0, 25.0, "2024-01-01/2024-03-31", 10, catalog=fake_cat)
+    assert picked is not None and picked.id == "S2_BEST"
+
+
+def test_a1_retry_patches_all_nan_scene_column_on_pandas3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retrying when a scene column was read as float64 (all-NaN) must not crash with pandas 3 TypeError."""
+    crossings = pd.DataFrame(
+        {"HYRIV_ID": [1], "RIVER_ID": [10], "lon": [90.0], "lat": [25.0]},
+        index=[0],
+    )
+    results = crossings.assign(
+        dry_status=["confirmed"],
+        dry_width_m=[100],
+        dry_scene=["S2_DRY_0"],
+        dry_cloud=[1.5],
+        monsoon_status=["error:TimeoutError"],
+        monsoon_width_m=[np.nan],
+        monsoon_scene=[np.nan],
+        monsoon_cloud=[np.nan],
+    )
+    c_csv = tmp_path / "crossings.csv"
+    r_csv = tmp_path / "results.csv"
+    crossings.to_csv(c_csv, index=False)
+    results.to_csv(r_csv, index=True)
+
+    def fake_one(r, border, bd, catalog=None, seasons=None):
+        return {
+            "idx": r.Index,
+            "monsoon_status": "confirmed",
+            "monsoon_width_m": 140.0,
+            "monsoon_scene": "S2A_MSIL2A_20240901T042701",
+            "monsoon_cloud": 8.2,
+        }
+
+    monkeypatch.setattr(a1_border_water, "load_border", lambda _raw: (None, None))
+    monkeypatch.setattr(a1_border_water, "one", fake_one)
+
+    out = a1_retry.retry_results("unused_raw", results_path=str(r_csv), crossings_path=str(c_csv))
+    assert out.loc[0, "monsoon_status"] == "confirmed"
+    assert out.loc[0, "monsoon_scene"] == "S2A_MSIL2A_20240901T042701"
+    assert out.loc[0, "monsoon_width_m"] == pytest.approx(140.0)
+    assert out.loc[0, "monsoon_cloud"] == pytest.approx(8.2)

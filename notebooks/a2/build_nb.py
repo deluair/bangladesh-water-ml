@@ -53,7 +53,7 @@ for d in ['S1Hand', 'LabelHand', 'S1Weak', 'S2IndexLabelWeak']:
         """def read_s1(p):
     with rasterio.open(p) as d:
         a = d.read().astype('float32')
-    return np.nan_to_num(np.clip(a, -50, 5), nan=-50.0)
+    return np.where(np.isfinite(a), np.clip(a, -50.0, 5.0), -50.0).astype('float32')
 
 
 def read_lab(p, weak=False):
@@ -145,7 +145,7 @@ def iou_counts(model, pairs, bs=16):
                 tot_i += i
                 tot_u += u
                 per.append(i / u if u else np.nan)
-    return tot_i / tot_u, np.nanmean(per)
+    return (tot_i / tot_u if tot_u else float('nan')), float(np.nanmean(per)) if per else float('nan')
 
 
 def fit(model, train_pairs, weak, epochs, lr, val_pairs):
@@ -196,7 +196,7 @@ def otsu_counts(pairs):
     for p, q in pairs:
         vv = read_s1(p)[0]
         y = read_lab(q)
-        v = (y >= 0) & (vv > -50)
+        v = (y >= 0) & np.isfinite(vv) & (vv > -50.0)
         vals = vv[v]
         t = float(threshold_otsu(vals)) if (vals.size > 100 and np.unique(vals).size >= 2) else -18.0
         pr = (vv < t) & v
@@ -205,7 +205,7 @@ def otsu_counts(pairs):
         tot_i += i
         tot_u += u
         per.append(i / u if u else np.nan)
-    return tot_i / tot_u, np.nanmean(per)
+    return (tot_i / tot_u if tot_u else float('nan')), float(np.nanmean(per)) if per else float('nan')
 
 
 rows = []
