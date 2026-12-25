@@ -1,0 +1,335 @@
+"""Unit tests for Stage A2 radar chipping, QC rendering, deduplication, eval, and fine-tuning."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+import rasterio
+import torch
+from rasterio.crs import CRS
+from rasterio.transform import from_origin
+from shapely.geometry import box, mapping
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "a2_bd"))
+sys.path.insert(0, str(REPO_ROOT / "a2_bd_v2"))
+
+import bd_eval  # noqa: E402
+import bd_finetune  # noqa: E402
+import check_pilot_chips  # noqa: E402
+import step1_search  # noqa: E402
+import step2_chips  # noqa: E402
+import step2b_reindex  # noqa: E402
+import step2c_dedupe  # noqa: E402
+import step3_qc  # noqa: E402
+
+
+def _write_chip_pair(
+    chips_dir: Path,
+    chip_id: str,
+    s1_arr: np.ndarray,
+    label_arr: np.ndarray,
+    dtype: str = "float32",
+) -> tuple[Path, Path]:
+    chips_dir.mkdir(parents=True, exist_ok=True)
+    h, w = label_arr.shape
+    tr = from_origin(90.0, 24.0, 0.0001, 0.0001)
+    s1_path = chips_dir / f"{chip_id}_S1.tif"
+    lbl_path = chips_dir / f"{chip_id}_Label.tif"
+    with rasterio.open(
+        s1_path,
+        "w",
+        driver="GTiff",
+        dtype=dtype,
+        count=s1_arr.shape[0],
+        height=h,
+        width=w,
+        crs=CRS.from_epsg(4326),
+        transform=tr,
+    ) as dst:
+        dst.write(s1_arr.astype(dtype))
+    with rasterio.open(
+        lbl_path,
+        "w",
+        driver="GTiff",
+        dtype="int16",
+        count=1,
+        height=h,
+        width=w,
+        crs=CRS.from_epsg(4326),
+        transform=tr,
+        nodata=-1,
+    ) as dst:
+        dst.write(label_arr.astype("int16"), 1)
+    return s1_path, lbl_path
+
+
+def test_step1_iso_parsing_and_nearest_s1_selection() -> None:
+    s2_dt = step1_search.parse_iso_utc("2024-09-12T04:27:01Z")
+    s2_geom = box(90.0, 23.0, 91.0, 24.0)
+
+    # Closer in time (1h) but disjoint spatially -> must be skipped
+    s1_far_space = SimpleNamespace(
+        id="S1_DISJOINT",
+        properties={"datetime": "2024-09-12T05:27:01Z"},
+        geometry=mapping(box(95.0, 23.0, 96.0, 24.0)),
+    )
+    # Intersecting, 6h gap
+    s1_near = SimpleNamespace(
+        id="S1_NEAR",
+        properties={"datetime": "2024-09-11T22:27:01Z"},
+        geometry=mapping(box(90.5, 23.5, 91.5, 24.5)),
+    )
+    # Intersecting, 12h gap
+    s1_later = SimpleNamespace(
+        id="S1_LATER",
+        properties={"datetime": "2024-09-12T16:27:01Z"},
+        geometry=mapping(box(90.2, 23.2, 91.2, 24.2)),
+    )
+
+    best, gap = step1_search.select_nearest_s1(s2_dt, s2_geom, [s1_far_space, s1_later, s1_near])
+    assert best is not None and best.id == "S1_NEAR"
+    assert gap == pytest.approx(6.0)
+
+
+def test_step2_grid_extent_and_chip_labeling() -> None:
+    tr, width, height = step2_chips.grid_extent(90.0, 23.0, 90.05, 23.05, step2_chips.PIXEL, pad_px=8)
+    assert isinstance(width, int) and isinstance(height, int)
+    assert width > 500 and height > 500
+    assert tr.a == pytest.approx(step2_chips.PIXEL)
+
+    # 32x32 synthetic arrays
+    shape = (32, 32)
+    b02 = np.full(shape, 500.0, dtype="float32")
+    b03 = np.full(shape, 500.0, dtype="float32")
+    b04 = np.full(shape, 500.0, dtype="float32")
+    b08 = np.full(shape, 2000.0, dtype="float32")
+    b11 = np.full(shape, 1500.0, dtype="float32")
+    scl = np.full(shape, 4.0, dtype="float32")  # vegetation
+    vv = np.full(shape, 0.1, dtype="float32")   # -10 dB
+    vh = np.full(shape, 0.03, dtype="float32")
+
+    # Mark 4 rows (12.5%) as water via MNDWI > 0 (b03 > b11)
+    b03[:4, :] = 2000.0
+    b11[:4, :] = 400.0
+    # Mark 2 pixels as SCL=6 (water) and 2 pixels as SCL=9 (cloud -> -1)
+    scl[10, 0:2] = 6.0
+    scl[11, 0:2] = 9.0
+
+    res = step2_chips.build_chip_arrays(b02, b03, b04, b08, b11, scl, vv, vh)
+    assert res["skip_reason"] is None
+    assert res["band"] == "high"
+    assert res["vv_mean_db"] == pytest.approx(-10.0, abs=1e-4)
+    assert res["label"][10, 0] == 1
+    assert res["label"][11, 0] == -1
+    assert res["water_frac"] == pytest.approx((4 * 32 + 2) / (32 * 32 - 2))
+
+    # Cloud cover >= 2% must skip with nodata_frac
+    scl_cloudy = scl.copy()
+    scl_cloudy[:2, :] = 9.0  # 6.25% cloud
+    assert step2_chips.build_chip_arrays(b02, b03, b04, b08, b11, scl_cloudy, vv, vh)["skip_reason"] == "nodata_frac"
+
+    # >1% invalid S1 pixels must skip with s1_invalid
+    vv_bad = vv.copy()
+    vv_bad[:2, :] = 0.0
+    assert step2_chips.build_chip_arrays(b02, b03, b04, b08, b11, scl, vv_bad, vh)["skip_reason"] == "s1_invalid"
+
+    # Low water band (0.5% <= water_frac < 3%)
+    b03_low = np.full(shape, 500.0, dtype="float32")
+    b11_low = np.full(shape, 1500.0, dtype="float32")
+    scl_clean = np.full(shape, 4.0, dtype="float32")
+    b03_low[0, :15] = 2000.0  # 15/1024 = 1.46%
+    b11_low[0, :15] = 400.0
+    low_res = step2_chips.build_chip_arrays(b02, b03_low, b04, b08, b11_low, scl_clean, vv, vh)
+    assert low_res["skip_reason"] is None
+    assert low_res["band"] == "low"
+
+    # 0% water must skip with water_frac_out_of_range
+    b03_dry = np.full(shape, 500.0, dtype="float32")
+    b11_dry = np.full(shape, 1500.0, dtype="float32")
+    assert (
+        step2_chips.build_chip_arrays(b02, b03_dry, b04, b08, b11_dry, scl_clean, vv, vh)["skip_reason"]
+        == "water_frac_out_of_range"
+    )
+
+
+def test_step2b_reindex_and_check_pilot_chips(tmp_path: Path) -> None:
+    s2_id = "S2A_MSIL2A_20240912T042701_R133_T46RDN_20240912T094948"
+    chip_id = f"BD_20240912_{s2_id}_0"
+    assert step2b_reindex.parse_chip_id(chip_id) == ("20240912", s2_id, "0")
+    assert step2b_reindex.parse_chip_id("invalid_name") is None
+
+    chips_dir = tmp_path / "chips"
+    s1 = np.stack([np.full((16, 16), -12.0, dtype="float32"), np.full((16, 16), -18.0, dtype="float32")])
+    lbl = np.zeros((16, 16), dtype="int16")
+    lbl[:2, :] = 1  # 12.5% water -> high band
+    lbl[15, 0] = -1
+    s1_path, lbl_path = _write_chip_pair(chips_dir, chip_id, s1, lbl)
+
+    pairs_path = tmp_path / "pairs.json"
+    pairs_path.write_text(
+        json.dumps(
+            [
+                {
+                    "s2_id": s2_id,
+                    "s1_id": "S1A_TEST",
+                    "s2_datetime": "2024-09-12T04:27:01Z",
+                    "s1_datetime": "2024-09-11T23:48:01Z",
+                    "gap_hours": 4.65,
+                }
+            ]
+        )
+    )
+    out_csv = tmp_path / "index.csv"
+    df = step2b_reindex.reindex_chips(str(chips_dir), str(pairs_path), str(out_csv))
+    assert len(df) == 1
+    assert df.iloc[0]["id"] == chip_id
+    assert df.iloc[0]["band"] == "high"
+    assert df.iloc[0]["vv_mean_db"] == pytest.approx(-12.0)
+
+    # Empty chips directory must write empty CSV with expected columns (no KeyError)
+    empty_dir = tmp_path / "empty_chips"
+    empty_dir.mkdir()
+    empty_df = step2b_reindex.reindex_chips(str(empty_dir), str(pairs_path), str(tmp_path / "empty.csv"))
+    assert empty_df.empty and list(empty_df.columns) == step2b_reindex.INDEX_COLUMNS
+
+    # Sanity checker passes on valid chip pair and catches defects
+    ok_res = check_pilot_chips.check_chip_pair(str(s1_path), str(lbl_path))
+    assert ok_res["issues"] == []
+    assert check_pilot_chips.check_chip_pair(str(s1_path), str(tmp_path / "missing.tif"))["issues"] == ["missing_label"]
+
+    bad_lbl = lbl.copy()
+    bad_lbl[0, 0] = 7
+    bad_s1 = np.zeros((2, 16, 16), dtype="float32")
+    bs1, blbl = _write_chip_pair(tmp_path / "bad_chips", "BD_BAD", bad_s1, bad_lbl)
+    bad_res = check_pilot_chips.check_chip_pair(str(bs1), str(blbl))
+    assert any("vv_zero_frac" in i for i in bad_res["issues"])
+    assert any("label_values" in i for i in bad_res["issues"])
+
+
+def test_step3_qc_rendering(tmp_path: Path) -> None:
+    arr = np.array([[np.nan, 10.0], [20.0, 30.0]], dtype="float32")
+    s = step3_qc.stretch(arr)
+    assert s.dtype == np.uint8 and s.shape == (2, 2)
+    assert step3_qc.stretch(np.full((4, 4), np.nan)).sum() == 0
+
+    lbl = np.array([[0, 1], [-1, 0]], dtype="int16")
+    im = step3_qc.label_img(lbl, size=2)
+    px = np.array(im)
+    assert tuple(px[0, 0]) == (255, 255, 255)
+    assert tuple(px[0, 1]) == (30, 80, 220)
+    assert tuple(px[1, 0]) == (220, 30, 30)
+
+    # Full 4-panel strip from cached npz
+    cid = "BD_TEST_0"
+    np.savez_compressed(
+        tmp_path / f".cache_{cid}.npz",
+        b02=np.ones((8, 8), dtype="float32"),
+        b03=np.ones((8, 8), dtype="float32") * 2,
+        b04=np.ones((8, 8), dtype="float32") * 3,
+        b08=np.ones((8, 8), dtype="float32") * 4,
+        b11=np.ones((8, 8), dtype="float32") * 5,
+        vv_db=np.full((8, 8), -12.0, dtype="float32"),
+        label=np.zeros((8, 8), dtype="int16"),
+    )
+    strip = step3_qc.build_strip(cid, out_qc=str(tmp_path), size=16)
+    assert strip.size == (64, 16)
+
+
+def test_step2c_dedupe_logic_and_v2_reproduction() -> None:
+    # Synthetic: keep latest processing baseline; rejected twin never triggers drop
+    sample = pd.DataFrame(
+        [
+            {"id": "BD_20231016_S2B_MSIL2A_20231016T043749_R033_T45RYJ_20231016T094425_0", "decision": "keep"},
+            {"id": "BD_20231016_S2B_MSIL2A_20231016T043749_R033_T45RYJ_20241108T183400_0", "decision": "keep"},
+            {"id": "BD_20231016_S2B_MSIL2A_20231016T043749_R033_T45RYJ_20231016T094425_1", "decision": "reject"},
+            {"id": "BD_20231016_S2B_MSIL2A_20231016T043749_R033_T45RYJ_20241108T183400_1", "decision": "keep"},
+        ]
+    )
+    dropped, stats = step2c_dedupe.find_reprocessed_duplicates(sample)
+    assert stats == {"qc_kept": 3, "unique_keys": 2, "duplicate_groups": 1, "dropped": 1, "final_size": 2}
+    assert dropped.iloc[0]["id"].endswith("20231016T094425_0")
+    assert dropped.iloc[0]["kept_twin_id"].endswith("20241108T183400_0")
+
+    # Exact reproduction on real a2_bd_v2/qc_decisions.csv
+    real_qc = pd.read_csv(REPO_ROOT / "a2_bd_v2/qc_decisions.csv")
+    real_dropped, real_stats = step2c_dedupe.find_reprocessed_duplicates(real_qc)
+    committed = pd.read_csv(REPO_ROOT / "a2_bd_v2/dedupe_dropped.csv")
+    assert real_stats["qc_kept"] == 323
+    assert real_stats["dropped"] == 28
+    assert real_stats["final_size"] == 295
+    pd.testing.assert_frame_equal(real_dropped, committed)
+
+
+def test_bd_eval_preprocessing_otsu_and_dedupe_ids() -> None:
+    # load_eval_ids respects sibling dedupe_dropped.csv in v2 and not in v1
+    ids_v1 = bd_eval.load_eval_ids(str(REPO_ROOT / "a2_bd/qc_decisions.csv"))
+    ids_v2 = bd_eval.load_eval_ids(str(REPO_ROOT / "a2_bd_v2/qc_decisions.csv"))
+    assert len(ids_v1) == 61
+    assert len(ids_v2) == 295
+
+    raw = np.array([[[-80.0, np.nan], [10.0, -10.0]], [[-20.0, -15.0], [-5.0, 20.0]]], dtype="float32")
+    clipped = bd_eval.preprocess_s1(raw)
+    assert clipped.min() == -50.0 and clipped.max() == 5.0
+    assert not np.isnan(clipped).any()
+
+    # Bimodal VV chip: dark water (-20 dB) vs bright land (-6 dB) -> Otsu recovers water cleanly
+    vv = np.full((20, 20), -6.0, dtype="float32")
+    vv[:10, :] = -20.0
+    valid = np.ones((20, 20), dtype=bool)
+    mask, vo = bd_eval.otsu_water_mask(vv, valid)
+    assert vo.all()
+    assert mask[:10, :].all() and (~mask[10:, :]).all()
+
+    # Constant VV chip must not raise ValueError inside threshold_otsu
+    const_vv = np.full((8, 8), -12.0, dtype="float32")
+    cmask, _ = bd_eval.otsu_water_mask(const_vv, np.ones((8, 8), dtype=bool))
+    assert cmask.shape == (8, 8)
+
+    # IoU counts must ignore masked pixels (valid == False)
+    pred = np.array([[True, True], [False, True]])
+    target = np.array([[True, False], [True, True]])
+    val = np.array([[True, True], [True, False]])
+    assert bd_eval.iou_counts(pred, target, val) == (1, 3)
+
+
+def test_bd_finetune_folds_augmentation_and_loss() -> None:
+    assert bd_finetune.select_device() in ("cuda", "mps", "cpu")
+
+    # Verify grouped 2-fold assignment on real v1 & v2 kept chips: zero group leakage across folds
+    q1 = bd_finetune.load_kept_frame(str(REPO_ROOT / "a2_bd/qc_decisions.csv"))
+    q2 = bd_finetune.load_kept_frame(str(REPO_ROOT / "a2_bd_v2/qc_decisions.csv"))
+    assert len(q1) == 61 and len(q2) == 295
+
+    for q, split, expected_groups in [(q1, "tile", 19), (q1, "date", 8), (q2, "tile", 27), (q2, "date", 36)]:
+        groups = bd_finetune.extract_group_key(q.id, split)
+        folds = bd_finetune.assign_greedy_folds(groups, n_folds=2)
+        assert groups.nunique() == expected_groups
+        # Every group must map to exactly one fold
+        assert (folds.groupby(groups).nunique() == 1).all()
+        counts = folds.value_counts().sort_index().tolist()
+        assert sum(counts) == len(q)
+
+    with pytest.raises(ValueError, match="Unsupported SPLIT"):
+        bd_finetune.extract_group_key(q1.id, "invalid")
+
+    # Augmentation preserves shape, float32 dtype, and discrete label values
+    np.random.seed(42)
+    x = np.random.uniform(-22, -6, size=(2, 32, 32)).astype("float32")
+    y = np.random.choice([-1, 0, 1], size=(32, 32)).astype("int64")
+    ax, ay = bd_finetune.augment_chip(x, y)
+    assert ax.shape == x.shape and ax.dtype == np.float32
+    assert ay.shape == y.shape and set(np.unique(ay)).issubset({-1, 0, 1})
+
+    # Masked BCE + Dice loss ignores label == -1 and produces valid gradients
+    logits = torch.zeros((2, 1, 8, 8), requires_grad=True)
+    target = torch.tensor(np.where(np.arange(128).reshape(2, 8, 8) % 3 == 0, -1, np.arange(128).reshape(2, 8, 8) % 2))
+    loss = bd_finetune.loss_fn(logits, target)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()

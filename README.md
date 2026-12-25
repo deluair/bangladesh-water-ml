@@ -1,296 +1,239 @@
 # bangladesh-water-ml
 
-Free satellite data and machine learning applied to two questions about Bangladesh's water:
+Open satellite imagery and machine learning applied to two empirical surface-water questions in Bangladesh:
 
-1. **Border rivers.** River maps show hundreds of channels crossing the Bangladesh–India border. At which of these
-   modelled crossings can a satellite actually see water flowing across the line, in the dry season and in the monsoon?
-2. **Flood mapping from radar.** Clouds hide Bangladesh's floods from optical satellites for most of the monsoon. Radar
-   sees through cloud. Does a radar flood-mapping model trained on floods elsewhere in the world work over Bangladesh,
-   and if not, what does it take to make it work?
+1. **Transboundary border rivers (Stage A1).** Hydrological river-network models place 1,675 modelled channel crossings along the Bangladesh–India border across 624 distinct rivers. At how many of these points does 10 m optical satellite imagery actually show one continuous water body crossing the international line in the dry season and in the monsoon?
+2. **All-weather radar flood segmentation (Stage A2).** Cloud cover obscures Bangladesh's monsoon floods from optical satellites. Synthetic aperture radar (SAR) penetrates cloud, yet global flood-mapping models trained on Sen1Floods11 collapse when applied directly to Bangladesh Planetary Computer Sentinel-1 RTC imagery. Why does transfer fail, and how much local Bangladesh supervision is required to recover performance?
 
-Everything here uses public data, runs on a laptop or a free/paid Google Colab GPU, and ships with the numbers it
-produced. Counts below were re-derived from the files in this repository on 2026-09-27.
+Every result below is derived directly from the public data, code, logs, and CSV artifacts committed in this repository and enforced by the local test suite (`bash scripts/verify.sh`).
 
 ---
 
-## Part 1 · In plain language
+## Architecture & Pipeline
 
-### What the satellites see
+```mermaid
+flowchart LR
+    subgraph A1["Stage A1: Border-River Verification (Optical 10 m)"]
+        HR["HydroRIVERS v1.0 & BBS/geoBoundaries"] --> CR["data/crossings.csv (1,675 pts, 624 rivers)"]
+        CR --> S2A["Planetary Computer Sentinel-2 L2A (Dry Jan-Mar <10% cloud; Monsoon Aug-Oct <40% cloud)"]
+        S2A --> NDWI["NDWI > 0 + 3x3 Binary Opening + Connected Components"]
+        NDWI --> BTEST["Both-Sides Border Test within 500 m (a1_border_water.py)"]
+        BTEST --> A1OUT["a1_results.csv + a1_summary.py (257 dry / 371 monsoon / 405 either)"]
+    end
 
-* **Sentinel-2** (European Space Agency, free) photographs the ground in visible and infrared light every 5 days at 10 m
-  detail. Water absorbs infrared light, so water pixels are easy to separate from land with a simple index (NDWI or
-  MNDWI, see the glossary). Its weakness: it cannot see through cloud, and Bangladesh is cloudy for most of June to
-  October, exactly when floods happen.
-* **Sentinel-1** (also free) is a radar. It sends microwave pulses and records how much bounces back. Calm water acts
-  like a mirror and sends the pulse away from the satellite, so water looks dark; land, crops and buildings scatter the
-  pulse back and look bright. Radar works through cloud and at night. Its weakness: the image is grainy ("speckle"),
-  and wind on water, wet soil, or flooded vegetation can confuse it.
-
-Both are read from **Microsoft Planetary Computer**, which hosts the imagery for free with no login.
-
-### Question 1: which border rivers really cross?
-
-A river network model (HydroRIVERS) laid over the official Bangladesh boundary produces **1,675 points** where a modelled
-channel with a catchment of at least 10 km² crosses the India-facing border, belonging to **624 distinct rivers**
-(961 flowing into Bangladesh, 714 flowing out). A model line on a map is not proof that water crosses there: many are
-small seasonal streams, some are artefacts of the model.
-
-For each crossing the pipeline takes the clearest Sentinel-2 image of a dry-season window (January to March 2024, under
-10% cloud) and of a monsoon window (August to October 2024, under 40% cloud), cuts a 1 km square around the point, marks
-water pixels, and asks one strict question: **is there one continuous body of water that touches the border within
-500 m of the point and has water on both sides of the line?** If yes, the crossing is "confirmed" for that season, and
-the width of water along the border line is measured.
-
-**What it found**
-
-| | Dry season | Monsoon | Either season |
-|---|---|---|---|
-| Crossings confirmed, of 1,675 | 257 | 371 | 405 |
-| Rivers with at least one confirmed crossing, of 624 | 105 | 147 | 157 |
-| Median width of water on the border line, confirmed crossings | 160 m | 220 m | |
-
-The result lines up with an independent record: the JRC Global Surface Water map, which counts how often Landsat has
-seen water at each spot since 1984. Of the 87 rivers with at least one crossing point that was water at least half the
-time, 80 are confirmed here; of the 434 rivers whose crossing points were all water less than 10% of the time, 21 are. Confirmation is concentrated
-in Rangpur (82 dry / 118 monsoon crossings) and Sylhet (77 / 96), the divisions where the big Himalayan and Meghalaya
-rivers enter. The unconfirmed majority is consistent with small channels narrower than a 10 m pixel or dry at the image
-date; it does not show that those rivers do not exist.
-
-### Question 2: a radar flood model for Bangladesh
-
-**Step 1, train on the world.** The standard open training set for radar flood mapping is **Sen1Floods11**: 11 flood
-events around the world, with 446 chips (512 × 512 pixel image squares) hand-labelled by analysts and 4,384 chips labelled
-automatically from optical images. It contains no Bangladesh chips. A U-Net (a standard image-segmentation network, see
-glossary) was trained on it on a Colab A100 GPU, three times with different random seeds, to show how stable the result
-is.
-
-**Step 2, build a Bangladesh test set.** To test the model on Bangladesh, the project built its own labelled chips from
-the 2024 flood season (August to October): each chip pairs a Sentinel-1 radar image with a cloud-free part of a
-Sentinel-2 optical image taken 4.6 to 19.5 hours apart. The optical image supplies the answer key (water or not, per
-pixel); clouds and cloud shadows are masked out and ignored. Every one of the **78 chips** was inspected by eye.
-**17 were rejected**, all for optical defects that make the answer key wrong (13 with cumulus clouds the cloud mask
-missed, 4 with haze and cumulus). No chip was rejected because the radar model disagreed with it: rejecting chips the
-model gets wrong would rig the test. **61 chips remain**, from 19 Sentinel-2 tiles and 8 dates, spread from 88.95°E to
-92.26°E and 21.59°N to 25.26°N.
-
-**Check set v2 (release v0.2.0).** The same chipping code, run over five earlier monsoon seasons (July to October,
-2019 to 2023), produced **358 more chips** with radar and optical images 4.5 to 19.5 hours apart. None overlaps the 2024
-set. **35 were rejected**, again only for optical defects (21 with cumulus the cloud mask missed, 11 with cloud shadow
-labelled as water, 3 with haze and cumulus), leaving 323 QC-kept chips. Among those, 28 are the same Sentinel-2
-acquisition reprocessed by ESA to a newer baseline (same sensing time, tile and chip number, different processing
-timestamp in the id); for each such pair only the chip built from the latest processing baseline is kept
-(`a2_bd_v2/step2c_dedupe.py`, dropped ids in `a2_bd_v2/dedupe_dropped.csv`). **295 chips remain** in the check set, from
-27 Sentinel-2 tiles and 36 dates, spread from 88.26°E to 92.27°E and 21.59°N to 26.28°N. One difference from v1: the v2
-keep/reject decisions were made by an AI vision model reading the same contact sheets, with a sample checked by a
-second AI model, not chip by chip by a person.
-
-**Step 3, score it.** The score is IoU (intersection over union): the overlap between predicted water and true water,
-divided by their combined area. 1.0 is perfect; 0 is no overlap. It is pooled over all chips. The yardstick is the
-**Otsu threshold**, the textbook non-ML method: in each chip, pick the brightness cut-off that best splits dark from
-bright pixels and call the dark side water.
-
-| Test set | U-Net, 3 seeds | Otsu |
-|---|---|---|
-| Sen1Floods11 test split, 90 chips | 0.661 / 0.665 / 0.666 | 0.210 |
-| Bolivia (a country held out of training), 15 chips | 0.648 / 0.698 / 0.697 | 0.351 |
-| **Bangladesh v1 (2024), 61 chips, model used as trained** | **0.235 / 0.147 / 0.092** | **0.525** |
-| **Bangladesh v2 (2019–2023), 295 chips, model used as trained** | **0.273 / 0.166 / 0.108** | **0.468** |
-
-The model that beats Otsu by three times on the world's test set does far worse than Otsu over Bangladesh, in both
-check sets.
-
-**Why.** Two causes were measured, not guessed.
-
-1. *The radar numbers are on a different scale.* Sen1Floods11 was built from one processing of Sentinel-1 (called
-   sigma0, from Google Earth Engine). Planetary Computer serves a terrain-corrected version (gamma0 RTC). Over Bangladesh
-   land it reads about 3.5 dB brighter in the VV channel and 5 dB brighter in VH. A model that learned "water is darker
-   than −15 dB" is then simply miscalibrated. Otsu is immune because it picks a fresh cut-off in every chip.
-2. *The model relies on speckle.* Smoothing the grain out of a chip the model handles well (from India, IoU 0.735) drops
-   it to 0.03. Reprojecting radar with the common "bilinear" method smooths it in exactly this way, so the Bangladesh
-   chips here use "nearest neighbour" reprojection, which keeps the grain.
-
-Training with deliberately shifted brightness and occasional smoothing (radiometric augmentation) keeps the world
-scores intact but lifts Bangladesh only a little: the three seeds above are that robust version; an earlier run without
-augmentation scores 0.049 on v1 and 0.055 on v2.
-
-**Step 4, teach it Bangladesh.** The fix is to show the model Bangladesh. The 61 chips are split in two groups; the
-model is fine-tuned on one group and scored on the other, then the roles swap, so **every chip is scored by a model that
-never saw it**. The groups are formed by Sentinel-2 tile (so the test chips come from places the model never saw) or,
-separately, by date (so they come from days it never saw). On check set v1 each variant ran with three seeds, twice:
-once on an Apple M-series GPU (`a2_bd/bd_finetune.py`) and once on a Colab L4 GPU (notebook 03, as committed). GPU
-arithmetic is not bit-identical across hardware, so the two runs differ slightly. On check set v2 the same script ran
-once per variant, on an Apple M5 Max GPU, with about 147 training chips each time.
-
-| Fine-tuning variant | v1 (61 chips): IoU, Apple GPU (mean ± sd, 3 seeds) | v1: IoU, Colab L4 | v1: Otsu | v2 (295 chips): IoU, Apple GPU (mean ± sd, 3 seeds) | v2: Otsu |
-|---|---|---|---|---|---|
-| Starting from the Sen1Floods11 model, held-out tiles | **0.815 ± 0.004** | **0.830 ± 0.004** | 0.525 | **0.805 ± 0.002** | 0.468 |
-| Starting from the Sen1Floods11 model, held-out dates | **0.823 ± 0.009** | **0.823 ± 0.009** | 0.525 | **0.804 ± 0.002** | 0.468 |
-| Starting from a generic ImageNet network, held-out tiles | 0.814 ± 0.011 | 0.820 ± 0.004 | 0.525 | 0.804 ± 0.004 | 0.468 |
-| Starting from a generic ImageNet network, held-out dates | 0.809 ± 0.008 | 0.801 ± 0.021 | 0.525 | 0.803 ± 0.005 | 0.468 |
-
-About 30 local chips take the model from far below Otsu (0.525) to 0.80–0.83. Whether it starts from the global flood
-model or from a generic image network barely matters (at most 0.022 IoU in either run): **the local labels do the work,
-the global training set adds little here.** That is the practical lesson for anyone mapping floods in Bangladesh with open radar.
-
-Check set v2 repeats the finding on five other monsoon seasons: fine-tuned scores of 0.803–0.805 against Otsu's 0.468,
-and the starting point changes the result by at most 0.001. About five times as many training chips did not lift v2 above v1;
-the two sets cover different years and places, so the small gap between them is not a like-for-like comparison.
-
-### Where AI is and is not used
-
-Machine learning is used only for the flood model (the U-Net). The border-river analysis is plain image arithmetic with
-fixed rules. No language model wrote any number, label or result in this repository; every figure above is printed by
-the code and files listed below. The Bangladesh answer key comes from optical satellite measurements. In check set v1
-every chip was checked by a person. In check set v2 the keep/reject decisions (not the labels themselves) were made by
-an AI vision model on contact sheets and spot-checked by a second AI model; `a2_bd_v2/qc_decisions.csv` records each
-decision, its reason and its review batch.
-
-### What can go wrong, and the safety nets
-
-* **Cloud the mask misses** makes a wrong answer key. Net: every chip inspected; the 17 bad v1 chips and 35 bad v2 chips
-  rejected with a written reason in `a2_bd/qc_decisions.csv` and `a2_bd_v2/qc_decisions.csv`. The v2 review was done
-  by AI models, so a missed cloud is more likely there than in v1.
-* **Radar and optical images a day apart** can disagree if water rose or fell in between. Net: pairs are at most 19.5 h
-  apart in both check sets; the effect remains a source of noise in both directions.
-* **A small test set** (61 chips) gives wide uncertainty. Net: three seeds, two different ways of holding data out, a
-  fixed baseline on the same chips, and a second, independent check set of 295 chips from 2019 to 2023. The results
-  are a strong signal, not a precise national accuracy figure.
-* **Tuning on the test set** would inflate scores. Net: the Bangladesh chips were never used to choose settings for the
-  global model; fine-tuning scores come only from chips held out of that run.
-* **Border-river misses** can come from cloud, image date or narrow channels. Net: two seasons, a 500 m search radius,
-  and an independent comparison with 40 years of Landsat water history.
+    subgraph A2["Stage A2: Radar Flood Segmentation (SAR 10 m)"]
+        S11["Sen1Floods11 v1.1 (4,384 weak + 252 hand chips)"] --> PRE["2-Stage ResNet-34 U-Net (Radiometric + Smoothing Aug, 3 Seeds)"]
+        PC["Planetary Computer S1 RTC gamma0 (Nearest Warp) + S2 L2A MNDWI/SCL (<24 h gap)"] --> CHIPS["512x512 Chips (a2_bd/step2_chips.py)"]
+        CHIPS --> QC["Optical Defect QC + ESA Baseline Dedupe (v1: 61 kept; v2: 323 QC-kept -> 295 unique)"]
+        PRE --> ZS["Zero-Shot Eval vs Per-Chip Otsu (a2_bd/bd_eval.py)"]
+        QC --> ZS
+        PRE --> FT["2-Fold Grouped Fine-Tuning by Tile or Date (a2_bd/bd_finetune.py)"]
+        QC --> FT
+        IMG["Generic ImageNet ResNet-34 Encoder"] --> FT
+    end
+```
 
 ---
 
-## Part 2 · Technical reference (verified 2026-09-27)
+## Empirical Findings
 
-### Notebooks
+### Stage A1 · Which modelled border rivers carry visible water across the line?
 
-| Notebook | What it does | Runtime |
-|---|---|---|
-| `notebooks/01_border_rivers_s2.ipynb` | A1 on a sample (`N = 40`, set `N = 0` for all 1,675); downloads boundaries and `data/crossings.csv` | CPU, minutes |
-| `notebooks/01_border_rivers_s2_colab_executed.ipynb` | The same, as executed on Colab (40-crossing sample) | |
-| `notebooks/02_flood_radar_unet.ipynb` | Downloads Sen1Floods11 v1.1 from `gs://sen1floods11`, trains the 3-seed robust U-Net, scores test and Bolivia | GPU; A100 about 50 min |
-| `notebooks/03_bangladesh_checkset_finetune.ipynb` | Downloads the check set and weights from release v0.1.0 (SHA-256 verified), scores zero-shot, runs all fine-tuning variants | GPU, about 10 min |
-| `notebooks/03b_bangladesh_checkset_v2_finetune.ipynb` | The same on check set v2 (downloaded from release v0.2.0; weights from v0.1.0). Not executed on Colab for this release; its asset-check and zero-shot cells were run on Apple MPS and match `a2_bd_v2/bd_eval.log` | GPU, about 5× notebook 03 |
+Intersecting HydroRIVERS v1.0 reaches (inclusion threshold: catchment `>= 10 km²` **or** average discharge `>= 0.1 m³/s`) with the India-facing Bangladesh boundary (BBS administrative lines `adm_level == 0`, nearer India than Myanmar) yields **1,675 crossing points** across **624 distinct rivers** (`961` flowing into Bangladesh, `714` flowing out; `445` crossings have catchment `< 10 km²` with modelled discharge `>= 0.106 m³/s`).
 
-Notebooks 02 and 03 are generated by `notebooks/a2/build_nb.py` and `build_nb03.py` (run from the repository root;
-`CHECKSET=v2 python notebooks/a2/build_nb03.py` writes notebook 03b).
+For each crossing, [`a1_border_water.py`](a1_border_water.py) selects the least-cloudy 2024 Sentinel-2 L2A scene in a dry window (Jan–Mar, `< 10%` cloud) and monsoon window (Aug–Oct, `< 40%` cloud), extracts a 1 km chip of B03/B08 at 10 m, computes `NDWI > 0` with one iteration of binary opening, and tests whether a single connected water component touches the buffered border within 500 m **and** has water pixels on both sides of the line. Crossing width is measured along the border line (`10 m` pixels).
 
-### Scripts and outputs
+| Metric | Dry season (Jan–Mar 2024) | Monsoon (Aug–Oct 2024) | Either season |
+|---|---:|---:|---:|
+| Confirmed crossings (of 1,675) | **257** | **371** | **405** |
+| Confirmed distinct rivers (of 624) | **105** | **147** | **157** |
+| Median water width at border (confirmed) | **160 m** | **220 m** | — |
+| `nodata` chips (`> 20%` zero pixels) | 6 | 5 | — |
+| Processing errors | 0 | 0 | 0 |
+
+**Cross-check against JRC Global Surface Water (Landsat, 1984–present):**
+* Rivers with max JRC occurrence `>= 50%` (`87` rivers): **80** confirmed in either season (`66` dry, `77` monsoon).
+* Rivers with `10–49%` occurrence (`103` rivers): **56** confirmed (`32` dry, `53` monsoon).
+* Rivers with `< 10%` occurrence (`434` rivers): **21** confirmed (`7` dry, `17` monsoon).
+
+**Division distribution of confirmed crossings (dry / monsoon):** Rangpur (`82 / 118`), Sylhet (`77 / 96`), Khulna (`41 / 54`), Rajshahi (`31 / 54`), Chattogram (`23 / 44`), Mymensingh (`3 / 5`). Unconfirmed crossings reflect channels narrower than a 10 m pixel, seasonal dryness at the scene date, or HydroRIVERS delineation offsets rather than proof that a stream does not exist.
+
+---
+
+### Stage A2 · Radar flood mapping over Bangladesh
+
+#### 1. Check sets built from Planetary Computer (zero overlap with Sen1Floods11)
+
+Each 512 × 512 chip (`8.983e-5°`, ~10 m) pairs Sentinel-1 RTC (`VV`, `VH` in dB, nearest-neighbour reprojection to preserve radar speckle) with a coincident Sentinel-2 L2A scene (`< 20%` scene cloud, `< 24 h` time gap). Optical labels set `1` where `MNDWI(B03, B11) > 0` or `SCL == 6` (water), `0` otherwise, and `-1` (ignored) for `SCL ∈ {0, 1, 3, 8, 9, 10}` or missing pixels; chips with `>= 2%` nodata or `< 99%` valid S1 are rejected.
+
+| Check set | Acquisition window | Candidate chips | Optical QC rejected | QC-kept | ESA baseline dedupe dropped | Final unique chips | Tiles / Dates | Geographic extent | S1–S2 gap | QC method |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| **v1 (2024)** | Aug–Oct 2024 | 78 | 17 (13 cumulus, 4 haze+cumulus) | 61 (50 high, 11 low) | 0 | **61** | 19 / 8 | 88.95°–92.26°E, 21.59°–25.26°N | 4.6–19.5 h | Manual eye inspection |
+| **v2 (2019–2023)** | Jul–Oct 2019–2023 | 358 | 35 (21 cumulus, 11 cloud shadow, 3 haze+cumulus) | 323 (292 high, 31 low) | 28 (`step2c_dedupe.py`) | **295** (264 high, 31 low) | 27 / 36 | 88.26°–92.27°E, 21.59°–26.28°N | 4.5–19.5 h | VLM on contact sheets, spot-checked by 2nd VLM |
+
+No chip in either check set was rejected for radar–optical disagreement; rejections strictly remove defective optical labels. In v2, 28 of the 323 QC-kept chips are duplicate Sentinel-2 acquisitions reprocessed by ESA to a newer baseline (same sensing time, MGRS tile, and chip number); [`a2_bd_v2/step2c_dedupe.py`](a2_bd_v2/step2c_dedupe.py) retains the latest processing timestamp and writes dropped IDs to [`a2_bd_v2/dedupe_dropped.csv`](a2_bd_v2/dedupe_dropped.csv).
+
+#### 2. Zero-shot transfer fails on Bangladesh despite strong global scores
+
+A ResNet-34 U-Net (`segmentation_models_pytorch.Unet('resnet34', in_channels=2, classes=1)`) was trained across 3 seeds (`20260927`, `1`, `2`) in two stages on Sen1Floods11 (12 epochs on 4,384 weak chips at lr `1e-3`, then 30 epochs on 252 hand chips at lr `2e-4`) using masked BCE + Dice loss and radiometric augmentation (±5 dB offset, ×0.75–1.25 contrast, 30% chance of 3 × 3 linear-power smoothing). All scores are **pooled IoU** (`sum(I) / sum(U)`) against a per-chip VV Otsu threshold baseline:
+
+| Evaluation set | Robust U-Net (seeds `20260927 / 1 / 2`) | No-aug U-Net (`unet_s1_water.pt`) | Per-chip Otsu | Primary source |
+|---|---|---|---|---|
+| Sen1Floods11 test (90 chips) | **0.661 / 0.665 / 0.666** | 0.662 | 0.210 | [`models/a2_results_robust_s1f11.csv`](models/a2_results_robust_s1f11.csv), [`models/a2_results_s1f11.csv`](models/a2_results_s1f11.csv) |
+| Bolivia hold-out (15 chips) | **0.648 / 0.698 / 0.697** | 0.721 | 0.351 | [`models/a2_results_robust_s1f11.csv`](models/a2_results_robust_s1f11.csv), [`models/a2_results_s1f11.csv`](models/a2_results_s1f11.csv) |
+| **Bangladesh v1 (2024, 61 chips)** | **0.235 / 0.147 / 0.092** | 0.049 | **0.525** | [`notebooks/03_bangladesh_checkset_finetune.ipynb`](notebooks/03_bangladesh_checkset_finetune.ipynb) (cell 4) |
+| **Bangladesh v2 (2019–2023, 295 deduped)** | **0.273 / 0.166 / 0.108** | 0.055 | **0.468** | [`a2_bd_v2/bd_eval_*.csv`](a2_bd_v2/numbers.md) minus `dedupe_dropped.csv` (323-row log: `0.266 / 0.161 / 0.106 / 0.056`, Otsu `0.472`) |
+
+**Measured causes of failure:**
+1. **Backscatter calibration shift:** Sen1Floods11 uses Google Earth Engine `sigma0`, whereas Planetary Computer serves terrain-corrected `gamma0` RTC, reading ~3.5 dB brighter in VV and ~5 dB brighter in VH over Bangladesh land. Per-chip Otsu is invariant to additive dB offsets; fixed-normalisation neural networks are miscalibrated.
+2. **Speckle dependence:** Smoothing speckle out of an in-domain Sen1Floods11 India chip (`IoU 0.735`) collapses predictions to `0.03`. Bilinear reprojection creates the same smoothing artefact, so Bangladesh chips use nearest-neighbour reprojection.
+
+#### 3. Local fine-tuning recovers ~0.80–0.83 IoU — and local labels dominate pre-training
+
+Using 2-fold greedy-balanced splits grouped strictly by Sentinel-2 MGRS tile (unseen locations) or acquisition date (unseen days), every chip is scored out-of-group (`25` epochs, AdamW `1e-4`, batch `4`, 3 seeds):
+
+| Fine-tuning variant | v1 (61 chips) Apple MPS | v1 (61 chips) Colab L4 | v1 Otsu | v2 (295 unique IDs, committed MPS run)* | v2 (all 323 rows, `bd_finetune.log`)* | v2 Otsu (295 / 323) |
+|---|---|---|---|---|---|---|
+| Sen1Floods11 init, held-out tiles | **0.815 ± 0.004** | **0.830 ± 0.004** | 0.525 | **0.800 ± 0.008** | 0.802 ± 0.008 | 0.468 / 0.472 |
+| Sen1Floods11 init, held-out dates | **0.823 ± 0.009** | **0.823 ± 0.009** | 0.525 | **0.804 ± 0.003** | 0.805 ± 0.003 | 0.468 / 0.472 |
+| ImageNet init, held-out tiles | 0.814 ± 0.011 | 0.820 ± 0.004 | 0.525 | **0.797 ± 0.004** | 0.799 ± 0.004 | 0.468 / 0.472 |
+| ImageNet init, held-out dates | 0.809 ± 0.008 | 0.801 ± 0.021 | 0.525 | **0.806 ± 0.002** | 0.807 ± 0.002 | 0.468 / 0.472 |
+
+*\*Provenance note on committed v2 fine-tuning files:* The committed files `a2_bd_v2/bd_finetune_results_*.csv` and [`a2_bd_v2/bd_finetune.log`](a2_bd_v2/bd_finetune.log) come from the 323-chip pre-dedupe Apple MPS run (folds `162 / 161`). Because every ESA-reprocessed twin shares both tile and date with its kept counterpart, **28 / 28 twin pairs landed in the same fold** (zero train–test twin leakage). Both the 295-unique-ID scores (excluding `dedupe_dropped.csv`) and the full 323-row log scores are shown above and verified in [`a2_bd_v2/numbers.md`](a2_bd_v2/numbers.md). Re-running [`a2_bd/bd_finetune.py`](a2_bd/bd_finetune.py) or [`notebooks/03b_bangladesh_checkset_v2_finetune.ipynb`](notebooks/03b_bangladesh_checkset_v2_finetune.ipynb) on the v0.2.0 checkset tarball automatically drops `dedupe_dropped.csv` before fold assignment (`~147–148` training chips per fold).
+
+**Core takeaway:** ~30 local Bangladesh chips per fold lift radar segmentation from far below Otsu (`0.09–0.27`) to **`0.80–0.83` pooled IoU**, and starting from a generic ImageNet ResNet-34 performs within `0.003` IoU (v2) to `0.022` IoU (v1 Colab L4) of starting from Sen1Floods11 flood weights. Local calibration-matched labels do the heavy lifting.
+
+---
+
+## Quickstart & Reproducible CLI
+
+### 1. Environment setup
+
+Python `>= 3.9` (tested on Python 3.9 and 3.12). Core dependencies:
+
+```bash
+pip install numpy pandas scipy scikit-image shapely geopandas rasterio \
+    pystac-client planetary-computer pillow nbformat torch segmentation-models-pytorch
+```
+
+### 2. Run local verification gate (offline, ~3 s)
+
+```bash
+bash scripts/verify.sh
+```
+
+Runs `py_compile`, `ruff check .`, the 19-test `pytest` suite (`tests/`), a privacy/path/secret leak scan, relative Markdown link checks, and notebook JSON validation.
+
+### 3. Reproduce committed summaries & deduplication (offline)
+
+```bash
+# Stage A1 border-river summary from a1_results.csv
+python3 a1_summary.py
+
+# Stage A2 v2 ESA-baseline deduplication check (writes dropped pairs to /tmp)
+python3 a2_bd_v2/step2c_dedupe.py a2_bd_v2/qc_decisions.csv /tmp/dedupe_check.csv
+```
+
+### 4. Run full pipelines or GPU evaluation/fine-tuning
+
+```bash
+# Stage A1: verify crossings (requires raw BBS + geoBoundaries shapefiles downloaded by notebook 01)
+python3 a1_border_water.py data/crossings.csv raw/
+python3 a1_retry.py raw/
+
+# Stage A2: inside an extracted v1 or v2 check-set directory containing chips/ and qc_decisions.csv
+python3 /path/to/a2_bd/bd_eval.py qc_decisions.csv models/unet_s1_water_robust_s20260927.pt eval_out.csv
+SPLIT=tile INIT=s1f11 WEIGHTS=/path/to/models python3 /path/to/a2_bd/bd_finetune.py
+
+# Regenerate unexecuted notebooks 02 and 03b from repo root
+python3 notebooks/a2/build_nb.py
+CHECKSET=v2 python3 notebooks/a2/build_nb03.py
+```
+
+[`a2_bd/bd_finetune.py`](a2_bd/bd_finetune.py) automatically selects CUDA, Apple Silicon MPS, or CPU.
+
+---
+
+## Repository Map
 
 | Path | Role |
 |---|---|
-| `data/crossings.csv` | 1,675 crossings: HydroRIVERS ids, direction, catchment (km²), mean discharge (m³/s), Strahler order, JRC GSW max occurrence (%), division, lon/lat |
-| `a0_pilot.py` | Early pilot of the per-crossing method |
-| `a1_border_water.py` | A1 for every crossing (`python a1_border_water.py data/crossings.csv <raw_dir>`; `raw_dir` holds the BBS and geoBoundaries files notebook 01 downloads) |
-| `a1_retry.py` | Re-runs rows that failed; `a1_results.csv` has 0 errors in both seasons |
-| `a1_summary.py` | Prints every A1 figure in Part 1 |
-| `a2_bd/step1_search.py` | Planetary Computer search: S2 L2A (< 20% cloud) paired with the nearest S1 RTC scene within 24 h |
-| `a2_bd/step2_chips.py` | 512 × 512 chips at 8.98e-5° (about 10 m): S1 VV/VH in dB (nearest-neighbour warp); label 1 if MNDWI(B03, B11) > 0 or SCL = 6, 0 otherwise, −1 where SCL ∈ {0, 1, 3, 8, 9, 10}; skip if ≥ 2% no-data; "high" band 3–85% water, "low" band 0.5–3%; at most 4 chips per scene pair |
-| `a2_bd/step3_qc.py` | Contact sheets for visual QC |
-| `a2_bd/index.csv`, `qc_decisions.csv` | 78 chips with scene ids, times, gap, location, water share; keep/reject with reason (61 keep: 50 high, 11 low) |
-| `a2_bd/bd_eval.py` | Zero-shot score of one model on the kept chips: `python bd_eval.py qc_decisions.csv <weights.pt> <out.csv>` (run inside the extracted check set); since v0.2.0 the output also carries per-chip intersection and union (`unet_I`, `unet_U`, `otsu_I`, `otsu_U`) so pooled IoU can be recomputed from the file |
-| `a2_bd/bd_finetune.py` | Fine-tuning comparison; `SPLIT=tile|date`, `INIT=s1f11|imagenet`, `WEIGHTS=<dir>`; 2-fold greedy balance, 25 epochs, AdamW 1e-4, batch 4 |
-| `a2_bd/bd_finetune_results_*.csv`, `bd_finetune.log`, `bd_ablation.log` | The four fine-tuning variants (per chip, per seed) and their printed summaries |
-| `a2_bd/bd_eval_*.csv` | Per-chip zero-shot scores |
-| `models/a2_results_s1f11.csv`, `a2_results_robust_s1f11.csv` | Sen1Floods11 test and Bolivia scores of the Colab runs |
-| `a2_bd_v2/step1_search.py` | Check set v2 search: as v1, with ten windows (July–August and September–October of 2019 to 2023); chipping (`a2_bd/step2_chips.py`) and QC sheets (`a2_bd/step3_qc.py`) unchanged |
-| `a2_bd_v2/check_pilot_chips.py` | Sanity check of chip files (band count, label values, empty radar) |
-| `a2_bd_v2/index.csv`, `qc_decisions.csv`, `scan_stats.json` | 358 chips; keep/reject with reason and review batch (323 keep: 292 high, 31 low); scan counts |
-| `a2_bd_v2/step2c_dedupe.py`, `dedupe_dropped.csv` | Among the 323 QC-kept chips, 28 are the same Sentinel-2 acquisition reprocessed by ESA to a newer processing baseline (same sensing time, tile, chip number; different processing timestamp); keeps the latest-baseline chip of each pair, drops the other (id, kept_twin_id); 295 chips remain |
-| `a2_bd_v2/bd_eval_*.csv`, `bd_eval.log` | Zero-shot scores on the 295 deduped, QC-kept v2 chips (`a2_bd/bd_eval.py`, run in the extracted v2 check set; excludes ids in `dedupe_dropped.csv` when present) |
-| `a2_bd_v2/bd_finetune_results_*.csv`, `bd_finetune.log` | The four fine-tuning variants on v2's 295 deduped chips (`a2_bd/bd_finetune.py`, run in the extracted v2 check set with `WEIGHTS` pointing at the v0.1.0 weights) |
-| `a2_bd_v2/numbers.md` | Every v2 figure in this README, mapped to the CSV cells it comes from |
+| [`data/crossings.csv`](data/crossings.csv) | 1,675 HydroRIVERS × BBS India-facing border crossings (`HYRIV_ID`, `RIVER_ID`, direction, catchment km², mean discharge m³/s, Strahler order, JRC GSW max occurrence %, division, lon/lat) |
+| [`a0_pilot.py`](a0_pilot.py) | Stratified 300 m Sentinel-2 NDWI pilot at border crossings |
+| [`a1_border_water.py`](a1_border_water.py) | Full Stage A1 dry/monsoon 10 m connected-component border crossing classifier |
+| [`a1_retry.py`](a1_retry.py) | In-place retry utility for rows with `error:*` (or `--include-nodata`) in [`a1_results.csv`](a1_results.csv) |
+| [`a1_summary.py`](a1_summary.py) | Prints every Stage A1 summary metric from [`a1_results.csv`](a1_results.csv) |
+| [`a2_bd/step1_search.py`](a2_bd/step1_search.py) | Planetary Computer STAC search & `< 24 h` S2/S1-RTC pairing + CQL2 cloud-filter check (v1, 2024) |
+| [`a2_bd/step2_chips.py`](a2_bd/step2_chips.py) | 512 × 512 Sen1Floods11-format chipper (`S1` nearest-neighbour dB + `MNDWI`/SCL labels) |
+| [`a2_bd/step2b_reindex.py`](a2_bd/step2b_reindex.py) | Rebuilds `index.csv` directly from written GeoTIFF chips and `pairs.json` |
+| [`a2_bd/step3_qc.py`](a2_bd/step3_qc.py) | Generates 4-panel QC strips (true colour, false colour, VV dB, label) and 8-row contact sheets |
+| [`a2_bd/bd_eval.py`](a2_bd/bd_eval.py) | Zero-shot U-Net vs Otsu evaluator (`dedupe_dropped.csv`-aware, writes per-chip `I`/`U` counts) |
+| [`a2_bd/bd_finetune.py`](a2_bd/bd_finetune.py) | 2-fold grouped tile/date fine-tuning (`SPLIT=tile\|date`, `INIT=s1f11\|imagenet`, CUDA/MPS/CPU) |
+| [`a2_bd_v2/step1_search.py`](a2_bd_v2/step1_search.py) | 10-window monsoon STAC pairing across 2019–2023 for check set v2 |
+| [`a2_bd_v2/step2c_dedupe.py`](a2_bd_v2/step2c_dedupe.py) | Drops older ESA-reprocessed twins among QC-kept v2 chips ([`a2_bd_v2/dedupe_dropped.csv`](a2_bd_v2/dedupe_dropped.csv)) |
+| [`a2_bd_v2/check_pilot_chips.py`](a2_bd_v2/check_pilot_chips.py) | GeoTIFF chip integrity checker (band count, float32 dtype, finite/non-zero radar, `{-1, 0, 1}` labels) |
+| [`a2_bd_v2/numbers.md`](a2_bd_v2/numbers.md) | Cell-level audit ledger mapping every v1 and v2 metric to its committed source file |
+| [`notebooks/01_border_rivers_s2.ipynb`](notebooks/01_border_rivers_s2.ipynb) | Interactive Colab notebook for Stage A1 (`N = 40` sample by default; `N = 0` for all 1,675) |
+| [`notebooks/01_border_rivers_s2_colab_executed.ipynb`](notebooks/01_border_rivers_s2_colab_executed.ipynb) | Archived executed Colab run of notebook 01 (40-crossing sample) |
+| [`notebooks/02_flood_radar_unet.ipynb`](notebooks/02_flood_radar_unet.ipynb) | 3-seed Sen1Floods11 U-Net training & evaluation (built by [`notebooks/a2/build_nb.py`](notebooks/a2/build_nb.py)) |
+| [`notebooks/03_bangladesh_checkset_finetune.ipynb`](notebooks/03_bangladesh_checkset_finetune.ipynb) | Executed Colab L4 run on Bangladesh check set v1 (primary source for v1 zero-shot & L4 fine-tune metrics) |
+| [`notebooks/03b_bangladesh_checkset_v2_finetune.ipynb`](notebooks/03b_bangladesh_checkset_v2_finetune.ipynb) | Check set v2 notebook (built via `CHECKSET=v2 python3 notebooks/a2/build_nb03.py`) |
+| [`tests/`](tests/test_data_integrity.py) | Offline `pytest` unit & data-integrity suite (`test_border_rivers.py`, `test_radar_pipeline.py`, `test_data_integrity.py`) |
+| [`scripts/verify.sh`](scripts/verify.sh) | Local CI verification gate (syntax, Ruff lint, pytest, leak scan, link & notebook validation) |
 
-### Model
+---
 
-`segmentation_models_pytorch.Unet('resnet34', in_channels=2, classes=1)`. Input: VV and VH in dB, clipped to [−50, 5],
-standardised with the Sen1Floods11 hand-labelled train mean (−11.19, −17.90) and sd (6.84, 6.58). Loss: masked binary
-cross-entropy plus Dice. Stage 1: 12 epochs on 4,384 weak chips, lr 1e-3; stage 2: 30 epochs on 252 hand chips, lr 2e-4.
-Augmentation: rotations, flips, per-band offset ±5 dB, contrast ×0.75–1.25 about the chip median, 30% chance of 3 × 3
-smoothing in linear power. Seeds 20260927, 1, 2.
+## Release Assets (SHA-256 Verified)
 
-### Release v0.1.0 files
+### Release `v0.1.0`
 
 | File | SHA-256 |
 |---|---|
-| `bd_s1_water_checkset_v1.tar.gz` (134 MB: `chips/`, `index.csv`, `qc_decisions.csv`) | `13ae52b3386822c19f34241eeacd92bcd1af4e799ff506129da07d3fc248b145` |
+| `bd_s1_water_checkset_v1.tar.gz` (134 MB: 78 chips, `index.csv`, `qc_decisions.csv`) | `13ae52b3386822c19f34241eeacd92bcd1af4e799ff506129da07d3fc248b145` |
 | `unet_s1_water_robust_s20260927.pt` | `63a67c3dac7b48c8ef2a013f3d8a8091c05552d1182142e89d1db4759ac44037` |
 | `unet_s1_water_robust_s1.pt` | `6da558652150d6ceff160647611dec9294d4fb9f0c1490a6704d38de85ccde45` |
 | `unet_s1_water_robust_s2.pt` | `5889a11b011c2491ba02c766bc761d074068503382baea05a213c7b8b74a16b4` |
-| `unet_s1_water.pt` (earlier run, no radiometric augmentation) | `b91dfdbfd8b00c8dcdbfd909cc5fd0657d230a3e3b378a39653084896dd11631` |
+| `unet_s1_water.pt` (earlier baseline without radiometric augmentation) | `b91dfdbfd8b00c8dcdbfd909cc5fd0657d230a3e3b378a39653084896dd11631` |
 
-### Release v0.2.0 files
+### Release `v0.2.0`
 
 | File | SHA-256 |
 |---|---|
-| `bd_s1_water_checkset_v2.tar.gz` (611 MB: `chips/` with all 358 chips, `index.csv`, `qc_decisions.csv`, `dedupe_dropped.csv`, `README_QC.md`) | `7bb45763c138f284a63da473f1db7df880b3fe8ca934f55a519e93e79d39f9af` |
+| `bd_s1_water_checkset_v2.tar.gz` (611 MB: 358 chips, `index.csv`, `qc_decisions.csv`, `dedupe_dropped.csv`, `README_QC.md`) | `7bb45763c138f284a63da473f1db7df880b3fe8ca934f55a519e93e79d39f9af` |
 
-The model weights are unchanged and stay attached to release v0.1.0.
+Model weights remain attached to release `v0.1.0`.
 
-### Running locally
+---
 
-Python 3.12. `pip install pystac-client planetary-computer rasterio geopandas shapely scipy scikit-image pandas
-segmentation-models-pytorch torch`. The fine-tuning script picks Apple GPU (MPS), CUDA or CPU automatically.
+## Limitations & Controls
 
-### Data sources and licences
+* **Unmasked clouds in optical ground truth:** Every chip was screened strictly for optical defects (`17` rejected in v1 by human inspection; `35` rejected in v2 by VLM review with second-model spot-checks). Residual unmasked cloud/shadow risk is higher in v2 than in manually inspected v1.
+* **S1–S2 temporal lag:** Paired acquisitions are `4.5–19.5 h` apart; rapid flood rise or drainage within that window introduces irreducible bidirectional label noise.
+* **Small-sample uncertainty & non-comparability across vintages:** Check set v1 (`61` chips, 2024) and v2 (`295` unique chips, 2019–2023) span different flood regimes and spatial footprints; minor IoU differences between v1 and v2 are not a controlled sample-size ablation.
+* **Zero test-set leakage:** Bangladesh chips were never used to select global Sen1Floods11 hyperparameters; all fine-tuning scores are strictly out-of-tile or out-of-date.
+* **Optical border-river omissions:** Sub-10 m streams, cloud-occluded dates, and boundary-geometry jitter cause false negatives in Stage A1; dry+monsoon windows, a 500 m search radius, and JRC 40-year Landsat validation bound these misses.
 
-* **Sentinel-1 RTC**: Microsoft Planetary Computer `sentinel-1-rtc` (Catalyst, Microsoft), CC BY 4.0. Contains modified
-  Copernicus Sentinel data 2019–2024.
-* **Sentinel-2 L2A**: Microsoft Planetary Computer `sentinel-2-l2a`, under the Copernicus Sentinel data terms. Contains
-  modified Copernicus Sentinel data 2019–2024.
-* **Sen1Floods11 v1.1** (`gs://sen1floods11`), downloaded by notebook 02, not redistributed here. Bonafilia, D.,
-  Tellman, B., Anderson, T., Issenberg, E. (2020). Sen1Floods11: a georeferenced dataset to train and test deep learning
-  flood algorithms for Sentinel-1. CVPR Workshops, 210–211.
-* **HydroRIVERS v1.0**, free for non-commercial and commercial use under the HydroSHEDS licence: Lehner, B., Grill, G.
-  (2013). Global river hydrography and network routing: baseline data and new approaches to study the world's large
-  river systems. Hydrological Processes 27(15): 2171–2186. Data at www.hydrosheds.org.
-* **JRC Global Surface Water**: Pekel, J.-F., Cottam, A., Gorelick, N., Belward, A. S. (2016). High-resolution mapping
-  of global surface water and its long-term changes. Nature 540: 418–422.
-* **Boundaries**: BBS administrative boundaries via OCHA HDX; geoBoundaries IND and MMR ADM0. Downloaded by notebook 01.
+---
 
-Code is MIT licensed (`LICENSE`). The model weights and the check set carry the attribution terms of the data they are
-derived from (above).
+## Data Sources & Licence
+
+* **Sentinel-1 RTC (`sentinel-1-rtc`)**: Microsoft Planetary Computer (Catalyst, Microsoft), CC BY 4.0. Contains modified Copernicus Sentinel data 2019–2024.
+* **Sentinel-2 L2A (`sentinel-2-l2a`)**: Microsoft Planetary Computer, Copernicus Sentinel data terms (2019–2024).
+* **Sen1Floods11 v1.1** (`gs://sen1floods11`): Bonafilia et al. (2020), *CVPR Workshops*, 210–211. Downloaded directly in notebook 02; not redistributed here.
+* **HydroRIVERS v1.0**: Lehner & Grill (2013), *Hydrological Processes* 27(15): 2171–2186 (`hydrosheds.org`).
+* **JRC Global Surface Water**: Pekel et al. (2016), *Nature* 540: 418–422.
+* **Administrative boundaries**: BBS via OCHA HDX; geoBoundaries IND & MMR ADM0.
+
+Code is MIT licensed ([`LICENSE`](LICENSE)). Derived weights and check-set tarballs carry the upstream Copernicus/Planetary Computer attribution terms.
 
 ---
 
 ## Glossary
 
-* **Catchment (upland area)**: the land area that drains into a river at a given point; a proxy for river size.
-* **Check set**: the Bangladesh chips used only for testing and, in held-out halves, for fine-tuning: v1 has 61 kept chips
-  from 2024 (checked by a person), v2 has 295 chips from 2019 to 2023 (323 kept by AI-model QC, less 28 dropped as
-  the same acquisition reprocessed by ESA).
-* **Chip**: a square cut from a satellite image, here 512 × 512 pixels (about 5 × 5 km).
-* **dB (decibel)**: the logarithmic unit radar brightness is reported in; +3 dB is roughly double the returned energy.
-* **Dice loss**: a training penalty that rewards overlap between predicted and true water, useful when water is a small
-  share of the image.
-* **Fine-tuning**: continuing to train an already-trained model on a small new dataset.
-* **Fold**: one of the two halves the check set is split into; each half is scored by a model trained on the other.
-* **gamma0 / sigma0**: two ways of expressing radar brightness; gamma0 RTC also corrects for terrain slope. The same
-  ground gives different numbers under each.
-* **ImageNet**: a large collection of ordinary photographs; networks pre-trained on it are a common generic starting
-  point.
-* **IoU (intersection over union)**: overlap of predicted and true water divided by their union; 1 is perfect. "Pooled"
-  means the overlaps and unions are summed over all chips before dividing.
-* **L2A**: Sentinel-2 processing level with atmospheric correction ("bottom of atmosphere" reflectance).
-* **MNDWI / NDWI**: water indices from two light bands (green with shortwave infrared, or green with near infrared);
-  positive values usually mean water.
-* **Nearest-neighbour / bilinear reprojection**: ways of re-gridding an image; nearest keeps original pixel values,
-  bilinear averages neighbours and smooths the image.
-* **Otsu threshold**: an automatic cut-off that best separates an image's pixels into two groups by brightness.
-* **Planetary Computer**: Microsoft's free archive of satellite data, searchable through STAC.
-* **Release asset**: a large file attached to a tagged version of this repository on GitHub instead of stored in it.
-* **ResNet-34**: a standard image-recognition network, used here as the encoder half of the U-Net.
-* **RTC (radiometric terrain correction)**: processing that removes brightness caused by slopes facing toward or away
-  from the radar.
-* **SCL (scene classification layer)**: Sentinel-2's own per-pixel label (water, cloud, shadow, vegetation, …).
-* **Seed**: the number that fixes a training run's random choices; different seeds show how much results vary by chance.
-* **Sen1Floods11**: the public radar flood dataset used for training (11 flood events worldwide, none in Bangladesh).
-* **SHA-256**: a fingerprint of a file; if one byte changes, the fingerprint changes.
-* **Speckle**: the grainy texture inherent to radar images.
-* **STAC**: a standard catalogue format for searching satellite images by place, time and cloud cover.
-* **Strahler order**: a river-size rank; headwater streams are order 1, and order rises where streams of equal order join.
-* **U-Net**: a neural network that labels every pixel of an image; here, water or not water.
-* **VV / VH**: Sentinel-1's two radar channels (sent vertical, received vertical or horizontal).
-* **Weak labels**: training labels made automatically (here from optical images) rather than by a person.
+* **dB (decibel):** Logarithmic radar backscatter scale (`10 * log10(power)`); `+3 dB` is roughly `2×` returned power.
+* **gamma0 RTC / sigma0:** Radiometric calibration conventions; `gamma0` RTC corrects backscatter for local terrain slope, shifting values relative to GEE `sigma0`.
+* **MNDWI / NDWI:** Modified / Normalized Difference Water Index (`(B03 - B11)/(B03 + B11)` and `(B03 - B08)/(B03 + B08)`); positive values indicate open water.
+* **Otsu threshold:** Automatic per-chip histogram cut-off separating dark (water) from bright (land) VV backscatter; invariant to additive calibration offsets.
+* **Pooled IoU:** Sum of per-chip intersections divided by sum of per-chip unions across valid (`label >= 0`) pixels.
+* **SCL (Scene Classification Layer):** Sentinel-2 L2A pixel classes (`6` = water; `{0, 1, 3, 8, 9, 10}` = nodata, saturated, cloud shadow, cloud, cirrus).
+* **Speckle:** Coherent multiplicative radar grain; nearest-neighbour warping preserves it, while bilinear interpolation smooths it away.

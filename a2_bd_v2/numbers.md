@@ -2,80 +2,91 @@
 
 All paths are relative to the repository root. "Pooled IoU" = sum of intersections / sum of unions over the chips named.
 QC-kept chips = rows of `a2_bd_v2/qc_decisions.csv` with `decision == keep` (323), joined to `a2_bd_v2/index.csv` on `id`.
-Check-set chips = QC-kept chips minus the 28 ids in `a2_bd_v2/dedupe_dropped.csv` (295); this is the set `bd_eval.py`
-and `bd_finetune.py` score, and what the README calls "kept" everywhere except the Scripts table's description of
-`qc_decisions.csv` itself. Tile = the `T..XXX` code in `id`; date = characters 4 to 11 of `id` (the Sentinel-2 date).
+Check-set chips = QC-kept chips minus the 28 ids in `a2_bd_v2/dedupe_dropped.csv` (295).
+Tile = the `T..XXX` MGRS code in `id`; date = characters 4 to 11 (`id[3:11]`, the Sentinel-2 date).
 
-## Dedupe (README Part 1, Step 2; technical reference; README_QC.md)
+## Dedupe (`a2_bd_v2/step2c_dedupe.py`)
 
 Some Sentinel-2 scenes were reprocessed by ESA to a newer processing baseline after the original chip was built. Chip
 ids are `BD_<date>_<platform>_<product>_<sensing time>_<orbit>_<tile>_<processing time>_<chip#>`; splitting on `_`,
 field 4 is the Sentinel-2 sensing time, field 6 the tile, field 7 the processing timestamp, field 8 the chip number.
 Two rows sharing (field 4, field 6, field 8) but differing in field 7 are the same acquisition, not independent chips.
 
-| README number | Source | Derivation |
+| Number | Source | Derivation |
 |---|---|---|
-| 358 reviewed | `qc_decisions.csv` | row count |
-| 323 kept by QC | `qc_decisions.csv` `decision` | count of `keep` |
-| 295 unique (sensing time, tile, chip#) keys among the 323 | `qc_decisions.csv`, id parsed as above | `a2_bd_v2/step2c_dedupe.py` |
-| 28 duplicate groups, 28 dropped | same | every duplicate group found has exactly 2 members, so groups dropped = excess chips dropped = 28 |
-| 295 chips in the check set | 323 − 28 | `dedupe_dropped.csv` has 28 rows (id, kept_twin_id); the kept twin is the row with the latest processing timestamp in each group |
+| 358 reviewed | `a2_bd_v2/qc_decisions.csv` | row count |
+| 323 kept by QC | `a2_bd_v2/qc_decisions.csv` `decision` | count of `keep` |
+| 295 unique (sensing time, tile, chip#) keys among the 323 | `a2_bd_v2/qc_decisions.csv`, id parsed as above | `a2_bd_v2/step2c_dedupe.py` |
+| 28 duplicate groups, 28 dropped | same | every duplicate group has exactly 2 members, so groups = excess chips dropped = 28 |
+| 295 unique chips in the check set | 323 − 28 | `a2_bd_v2/dedupe_dropped.csv` has 28 rows (`id, kept_twin_id`); keeps the latest processing timestamp |
 
-`qc_decisions.csv` is not modified by dedupe (it still shows 323 keep / 35 reject, the pre-dedupe QC decision).
-`bd_eval.py` and `bd_finetune.py` read `qc_decisions.csv` as before, then additionally drop any id present in
-`dedupe_dropped.csv` when that file exists next to it (inert for the v1 check set, which has no such file).
+`a2_bd_v2/qc_decisions.csv` is not modified by dedupe (it records the pre-dedupe QC decision for every candidate chip:
+323 keep / 35 reject). `a2_bd/bd_eval.py` and `a2_bd/bd_finetune.py` exclude any id listed in a sibling
+`dedupe_dropped.csv` automatically when run on the extracted v2 tarball.
 
-## Check set v2 description (README Part 1, Step 2; notebook 03b; glossary; technical reference)
+## Check set v2 metadata
 
-| README number | Source | Derivation |
+| Number | Source | Derivation |
 |---|---|---|
-| 358 chips | `qc_decisions.csv`, `index.csv` | row count of each (358; same ids in both) |
-| 323 kept by QC, 35 rejected | `qc_decisions.csv` `decision` | count of `keep` (323) and `reject` (35) |
-| 21 / 11 / 3 reject reasons | `qc_decisions.csv` `reason` where `decision == reject` | `unmasked cumulus` 21, `cloud shadow labelled water` 11, `haze/unmasked cumulus` 3 |
-| 295 in the check set | 323 QC-kept − 28 deduped (see above) | |
-| 27 tiles, 36 dates | check-set chips (295) | distinct tile codes 27; distinct dates 36 (unchanged by dedupe: the dropped 28 share tiles/dates with a kept chip) |
-| 88.26°E to 92.27°E, 21.59°N to 26.28°N | `index.csv` `lon_center`, `lat_center`, check-set chips | min/max, 2 decimals (unchanged by dedupe) |
-| 4.5 to 19.5 hours | `index.csv` `gap_hours`, check-set chips | min 4.4934, max 19.5393 |
-| 292 high, 31 low (QC-kept, 323) | `index.csv` `band`, QC-kept chips | value counts; all 28 duplicates dropped are "high" band, so the check set (295) is 264 high, 31 low |
-| 2019 to 2023 | `index.csv` `s2_datetime`; `step1_search.py` `WINDOWS` | check-set chips per year: 2019 98, 2020 21, 2021 26, 2022 105, 2023 45 |
-| about 147 training chips | `bd_finetune_results_*.csv` `fold` | fold sizes 148 and 147 in every variant; each fold trains on the other |
-| 611 MB, sha256 `7bb45763…39af` | release asset `bd_s1_water_checkset_v2.tar.gz` | 611,004,939 bytes; `shasum -a 256`; rebuilt to add `dedupe_dropped.csv` and the updated `README_QC.md` |
+| 358 chips | `a2_bd_v2/qc_decisions.csv`, `a2_bd_v2/index.csv` | row count of each (358; identical id set) |
+| 323 kept by QC, 35 rejected | `a2_bd_v2/qc_decisions.csv` `decision` | count of `keep` (323) and `reject` (35) |
+| 21 / 11 / 3 reject reasons | `a2_bd_v2/qc_decisions.csv` `reason` where `decision == reject` | `unmasked cumulus` 21, `cloud shadow labelled water` 11, `haze/unmasked cumulus` 3 |
+| 295 deduplicated check-set chips | 323 QC-kept − 28 deduped | `a2_bd_v2/dedupe_dropped.csv` |
+| 27 tiles, 36 dates | check-set chips (295) | distinct tile codes 27; distinct dates 36 (unchanged by dedupe) |
+| 88.26°E to 92.27°E, 21.59°N to 26.28°N | `a2_bd_v2/index.csv` `lon_center`, `lat_center` | min/max across the 295 check-set chips, 2 decimals (unchanged by dedupe) |
+| 4.5 to 19.5 hours | `a2_bd_v2/index.csv` `gap_hours` | min 4.4934, max 19.5393 across the 295 check-set chips (4.4841–19.5393 across all 358) |
+| 292 high, 31 low (323 QC-kept); 264 high, 31 low (295 deduped) | `a2_bd_v2/index.csv` `band` | all 28 dropped duplicates are `high` band |
+| 2019 to 2023 | `a2_bd_v2/index.csv` `s2_datetime`; `a2_bd_v2/step1_search.py` `WINDOWS` | 295 check-set chips per year: 2019: 98, 2020: 21, 2021: 26, 2022: 105, 2023: 45 |
+| 611 MB, sha256 `7bb45763…39af` | release asset `bd_s1_water_checkset_v2.tar.gz` | 611,004,939 bytes; `shasum -a 256` |
 
-## Zero-shot scores on v2 (README Step 3 table, "0.055 on v2")
+## Zero-shot scores on v2
 
-`a2_bd_v2/bd_eval_<model>.csv`, 295 rows each (dedupe applied inside `bd_eval.py`); U-Net = `sum(unet_I) / sum(unet_U)`,
-Otsu = `sum(otsu_I) / sum(otsu_U)`. The same values are printed in `a2_bd_v2/bd_eval.log`.
+The committed files `a2_bd_v2/bd_eval_<model>.csv` contain all **323 QC-kept rows** (matching `a2_bd_v2/bd_eval.log`).
+Because zero-shot evaluation scores each chip independently, excluding the 28 ids in `a2_bd_v2/dedupe_dropped.csv`
+directly from those CSVs gives the exact 295-chip pooled IoU (`sum(unet_I) / sum(unet_U)`, `sum(otsu_I) / sum(otsu_U)`):
 
-| README number | File | Exact value |
-|---|---|---|
-| 0.273 | `bd_eval_robust_s20260927.csv` | 0.2734 |
-| 0.166 | `bd_eval_robust_s1.csv` | 0.1661 |
-| 0.108 | `bd_eval_robust_s2.csv` | 0.1081 |
-| 0.055 (no radiometric augmentation, `unet_s1_water.pt`) | `bd_eval_l4_model.csv` | 0.0547 |
-| Otsu 0.468 | any of the four files (identical Otsu columns) | 0.4681 |
-
-## Fine-tuning on v2 (README Step 4 table, v2 columns)
-
-`a2_bd_v2/bd_finetune_results_<split>_<init>.csv`: one row per (seed, chip), 295 chips per seed (dedupe applied inside
-`bd_finetune.py`), no duplicates. Per seed: `sum(I) / sum(U)`; the README gives mean ± sample sd over the three seeds.
-Printed in `a2_bd_v2/bd_finetune.log`.
-
-| README row | File | Seed 20260927 / 1 / 2 | Mean ± sd |
+| Model | File | 295 deduped chips (exact / rounded) | All 323 QC-kept rows (`bd_eval.log`) |
 |---|---|---|---|
-| Sen1Floods11 start, held-out tiles | `bd_finetune_results_tile_s1f11.csv` | 0.8067 / 0.8022 / 0.8057 | 0.8049 ± 0.0024 → 0.805 ± 0.002 |
-| Sen1Floods11 start, held-out dates | `bd_finetune_results_date_s1f11.csv` | 0.8061 / 0.8038 / 0.8031 | 0.8043 ± 0.0016 → 0.804 ± 0.002 |
-| ImageNet start, held-out tiles | `bd_finetune_results_tile_imagenet.csv` | 0.8058 / 0.7986 / 0.8064 | 0.8036 ± 0.0043 → 0.804 ± 0.004 |
-| ImageNet start, held-out dates | `bd_finetune_results_date_imagenet.csv` | 0.7980 / 0.8053 / 0.8068 | 0.8034 ± 0.0047 → 0.803 ± 0.005 |
-| Otsu 0.468 (v2 column) | `bd_eval_*.csv` as above; also printed at the end of each run in `bd_finetune.log` | 0.4681 |
-| "0.803–0.805" | min and max of the four means above | |
-| "at most 0.001" | tiles: 0.8049 − 0.8036 = 0.0013; dates: 0.8043 − 0.8034 = 0.0009 | |
+| Robust seed 20260927 | `a2_bd_v2/bd_eval_robust_s20260927.csv` | `0.2734` → **0.273** | `0.2659` → 0.266 |
+| Robust seed 1 | `a2_bd_v2/bd_eval_robust_s1.csv` | `0.1661` → **0.166** | `0.1611` → 0.161 |
+| Robust seed 2 | `a2_bd_v2/bd_eval_robust_s2.csv` | `0.1081` → **0.108** | `0.1058` → 0.106 |
+| No radiometric augmentation (`unet_s1_water.pt`) | `a2_bd_v2/bd_eval_l4_model.csv` | `0.0547` → **0.055** | `0.0559` → 0.056 |
+| Otsu baseline (identical across all 4 CSVs) | `a2_bd_v2/bd_eval_*.csv` | `0.4681` → **0.468** | `0.4719` → 0.472 |
+
+## Fine-tuning on v2
+
+**Provenance note (verified directly from committed files):** The committed files `a2_bd_v2/bd_finetune_results_*.csv`
+(969 rows = 3 seeds × 323 chips; folds `[162, 161]`) and `a2_bd_v2/bd_finetune.log` record the Apple MPS fine-tuning run
+executed on all 323 QC-kept chips prior to removing the 28 ESA-reprocessed twins. Because every reprocessed twin shares
+both its MGRS tile and acquisition date with its kept counterpart, **28 / 28 twin pairs landed in the same fold** in
+all four variants (zero train-to-test twin leakage). Scoring the committed CSVs strictly on the 295 unique check-set ids
+(excluding `a2_bd_v2/dedupe_dropped.csv`) and over all 323 committed rows yields:
+
+| Variant | File | 295 deduped IDs (seed 20260927 / 1 / 2 → mean ± sd) | All 323 rows (`bd_finetune.log`, mean ± sd) |
+|---|---|---|---|
+| Sen1Floods11 start, held-out tiles | `a2_bd_v2/bd_finetune_results_tile_s1f11.csv` | `0.7912 / 0.8052 / 0.8047` → **0.800 ± 0.008** | `0.7929 / 0.8063 / 0.8061` → 0.802 ± 0.008 |
+| Sen1Floods11 start, held-out dates | `a2_bd_v2/bd_finetune_results_date_s1f11.csv` | `0.8019 / 0.8024 / 0.8076` → **0.804 ± 0.003** | `0.8032 / 0.8037 / 0.8086` → 0.805 ± 0.003 |
+| ImageNet start, held-out tiles | `a2_bd_v2/bd_finetune_results_tile_imagenet.csv` | `0.8013 / 0.7940 / 0.7959` → **0.797 ± 0.004** | `0.8030 / 0.7960 / 0.7974` → 0.799 ± 0.004 |
+| ImageNet start, held-out dates | `a2_bd_v2/bd_finetune_results_date_imagenet.csv` | `0.8081 / 0.8038 / 0.8058` → **0.806 ± 0.002** | `0.8094 / 0.8049 / 0.8076` → 0.807 ± 0.002 |
+| Otsu baseline | `a2_bd_v2/bd_eval_*.csv`, `bd_finetune.log` | **0.468** (`0.4681`) | 0.472 (`0.4719`) |
+
+Re-running `a2_bd/bd_finetune.py` (or `notebooks/03b_bangladesh_checkset_v2_finetune.ipynb`) on the extracted v0.2.0
+release tarball automatically excludes `dedupe_dropped.csv` before fold assignment (~147–148 training chips per fold).
 
 ## v0.1.0 numbers kept for comparison
 
-Unchanged from release v0.1.0. v1 zero-shot scores (0.235 / 0.147 / 0.092 / 0.049, Otsu 0.525) were reproduced
-exactly for this release by rerunning `a2_bd/bd_eval.py` on the v1 check set; the per-chip files `a2_bd/bd_eval_*.csv`
-are byte-identical to the rerun. v1 Apple GPU fine-tuning means and sds come from `a2_bd/bd_finetune_results_*.csv`
-(per-seed `sum(I) / sum(U)`: tiles/s1f11 0.8145 ± 0.0037, dates/s1f11 0.8230 ± 0.0095, tiles/imagenet 0.8137 ± 0.0115,
-dates/imagenet 0.8088 ± 0.0083). v1 Colab L4 figures are the outputs saved in
-`notebooks/03_bangladesh_checkset_finetune.ipynb`. v1 has no reprocessed-duplicate issue (a single 2024 search window,
-no dedupe file), so `a2_bd/bd_eval.py` and `a2_bd/bd_finetune.py` run on it exactly as before.
+* **v1 zero-shot pooled IoU** (`0.235 / 0.147 / 0.092` robust 3 seeds, `0.049` no-aug, Otsu `0.525`): recorded in the
+  executed output of `notebooks/03_bangladesh_checkset_finetune.ipynb` (cell 4). The committed v1 per-chip files
+  `a2_bd/bd_eval_*.csv` (v0.1.0 schema: `id, water_frac, unet_iou, otsu_iou`) store per-chip IoUs (`chip-mean`:
+  `0.276 / 0.226 / 0.179 / 0.099`, Otsu `0.478`).
+* **v1 Apple MPS fine-tuning** (`a2_bd/bd_finetune_results_*.csv`, 183 rows = 3 seeds × 61 chips; `a2_bd/bd_finetune.log`
+  and `a2_bd/bd_ablation.log`):
+  - `tile / s1f11`: `0.8145 ± 0.0037` → **0.815 ± 0.004**
+  - `date / s1f11`: `0.8230 ± 0.0095` → **0.823 ± 0.009**
+  - `tile / imagenet`: `0.8137 ± 0.0115` → **0.814 ± 0.011**
+  - `date / imagenet`: `0.8088 ± 0.0083` → **0.809 ± 0.008**
+* **v1 Colab L4 fine-tuning**: executed outputs saved in `notebooks/03_bangladesh_checkset_finetune.ipynb` (cells 5–6):
+  - `tile / s1f11`: **0.830 ± 0.004**
+  - `date / s1f11`: **0.823 ± 0.009**
+  - `tile / imagenet`: **0.820 ± 0.004**
+  - `date / imagenet`: **0.801 ± 0.021**

@@ -24,37 +24,111 @@ from scipy import ndimage
 from shapely.geometry import Point, box
 from shapely.ops import unary_union
 
+STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
 YEAR = 2024
 SEASONS = {"dry": (f"{YEAR}-01-01/{YEAR}-03-31", 10), "monsoon": (f"{YEAR}-08-01/{YEAR}-10-31", 40)}
 HALF = 500  # metres
 SEARCH_M = 500
 
-cat = pystac_client.Client.open("https://planetarycomputer.microsoft.com/api/stac/v1", modifier=pc.sign_inplace)
+_CATALOG: pystac_client.Client | None = None
 
 
-def load_border(raw: str) -> gpd.GeoSeries:
+def get_catalog() -> pystac_client.Client:
+    """Lazily open the Planetary Computer STAC catalog."""
+    global _CATALOG
+    if _CATALOG is None:
+        _CATALOG = pystac_client.Client.open(STAC_URL, modifier=pc.sign_inplace)
+    return _CATALOG
+
+
+def load_border(raw: str) -> tuple[gpd.GeoSeries, gpd.GeoSeries]:
     lines = gpd.read_file(f"{raw}/bbs/bgd_adminlines.shp").to_crs(32646)
     intl = lines[lines.adm_level == 0].copy()
     ind = unary_union(gpd.read_file(f"{raw}/ind_adm0.geojson").to_crs(32646).geometry)
     mmr = unary_union(gpd.read_file(f"{raw}/mmr_adm0.geojson").to_crs(32646).geometry)
     keep = intl.geometry.distance(ind) <= intl.geometry.distance(mmr)
     bd = unary_union(gpd.read_file(f"{raw}/bbs/bgd_admin0.shp").to_crs(32646).geometry)
-    return gpd.GeoSeries([unary_union(intl[keep].geometry)], crs=32646), gpd.GeoSeries([bd], crs=32646)
+    return (
+        gpd.GeoSeries([unary_union(intl[keep].geometry)], crs=32646),
+        gpd.GeoSeries([bd], crs=32646),
+    )
 
 
-def scene(lon: float, lat: float, window: str, cloud: int):
-    items = list(cat.search(collections=["sentinel-2-l2a"], intersects={"type": "Point", "coordinates": [lon, lat]},
-                            datetime=window, filter_lang="cql2-json",
-                            filter={"op": "<", "args": [{"property": "eo:cloud_cover"}, cloud]}).items())
+def scene(
+    lon: float,
+    lat: float,
+    window: str,
+    cloud: int,
+    catalog: pystac_client.Client | None = None,
+):
+    cat = catalog or get_catalog()
+    items = list(
+        cat.search(
+            collections=["sentinel-2-l2a"],
+            intersects={"type": "Point", "coordinates": [lon, lat]},
+            datetime=window,
+            filter_lang="cql2-json",
+            filter={"op": "<", "args": [{"property": "eo:cloud_cover"}, cloud]},
+        ).items()
+    )
     return min(items, key=lambda i: i.properties["eo:cloud_cover"]) if items else None
 
 
-def one(r, border, bd) -> dict:
+def classify_crossing_chip(
+    green: np.ndarray,
+    nir: np.ndarray,
+    transform,
+    border_geom,
+    bd_geom,
+    point_geom,
+    half_m: float = HALF,
+    search_m: float = SEARCH_M,
+) -> tuple[str, int]:
+    """Evaluate a 10 m B03/B08 chip for a connected water body crossing the border.
+
+    Returns (status, width_m).
+    """
+    g = np.asarray(green, dtype="float32")
+    n = np.asarray(nir, dtype="float32")
+    if (g == 0).mean() > 0.2:
+        return "nodata", 0
+
+    water = ((g - n) / np.maximum(g + n, 1.0)) > 0
+    water = ndimage.binary_opening(water, iterations=1)
+    lab, _ = ndimage.label(water)
+
+    chipgeom = box(point_geom.x - half_m, point_geom.y - half_m, point_geom.x + half_m, point_geom.y + half_m)
+    b = border_geom.intersection(chipgeom)
+    if b.is_empty:
+        return "border_outside_chip", 0
+
+    near = b.intersection(point_geom.buffer(search_m))
+    if near.is_empty:
+        return "border_outside_search", 0
+
+    bline = rasterize([(near.buffer(10), 1)], out_shape=g.shape, transform=transform, fill=0).astype(bool)
+    inside = rasterize([(bd_geom, 1)], out_shape=g.shape, transform=transform, fill=0).astype(bool)
+
+    best_w, confirmed = 0, False
+    for k in np.unique(lab[bline & water]):
+        if k == 0:
+            continue
+        comp = lab == k
+        both = (comp & inside & ~bline).any() and (comp & ~inside & ~bline).any()
+        width = int((comp & bline).sum() / 2)  # buffered line is ~2 px thick
+        if both:
+            confirmed = True
+            best_w = max(best_w, width * 10)
+
+    return ("confirmed" if confirmed else "no_water_crossing"), best_w
+
+
+def one(r, border: gpd.GeoSeries, bd: gpd.GeoSeries, catalog: pystac_client.Client | None = None) -> dict:
     out = {"idx": r.Index}
     pt = gpd.GeoSeries([Point(r.lon, r.lat)], crs=4326)
     for season, (win, cloud) in SEASONS.items():
         try:
-            it = scene(r.lon, r.lat, win, cloud)
+            it = scene(r.lon, r.lat, win, cloud, catalog=catalog)
             if it is None:
                 out[f"{season}_status"] = "no_scene"
                 continue
@@ -65,33 +139,15 @@ def one(r, border, bd) -> dict:
                 n = n_src.read(1, window=win_, boundless=True, fill_value=0).astype("float32")
                 tr = g_src.window_transform(win_)
                 crs = g_src.crs
-            if (g == 0).mean() > 0.2:
-                out[f"{season}_status"] = "nodata"
-                continue
-            water = ((g - n) / np.maximum(g + n, 1)) > 0
-            water = ndimage.binary_opening(water, iterations=1)
-            lab, _ = ndimage.label(water)
-            chipgeom = box(p.x - HALF, p.y - HALF, p.x + HALF, p.y + HALF)
-            b = border.to_crs(crs).iloc[0].intersection(chipgeom)
-            if b.is_empty:
-                out[f"{season}_status"] = "border_outside_chip"
-                continue
-            near = b.intersection(p.buffer(SEARCH_M))
-            bline = rasterize([(near.buffer(10), 1)], out_shape=g.shape, transform=tr, fill=0).astype(bool)
-            inside = rasterize([(bd.to_crs(crs).iloc[0], 1)], out_shape=g.shape, transform=tr, fill=0).astype(bool)
-            best_w, confirmed = 0, False
-            for k in np.unique(lab[bline & water]):
-                comp = lab == k
-                both = (comp & inside & ~bline).any() and (comp & ~inside & ~bline).any()
-                width = int((comp & bline).sum() / 2)  # buffered line is ~2 px thick
-                if both:
-                    confirmed = True
-                    best_w = max(best_w, width * 10)
-            out[f"{season}_status"] = "confirmed" if confirmed else "no_water_crossing"
-            out[f"{season}_width_m"] = best_w
-            out[f"{season}_scene"] = it.id
-            out[f"{season}_cloud"] = round(it.properties["eo:cloud_cover"], 1)
-        except Exception as exc:  # keep going; record why
+            status, best_w = classify_crossing_chip(
+                g, n, tr, border.to_crs(crs).iloc[0], bd.to_crs(crs).iloc[0], p
+            )
+            out[f"{season}_status"] = status
+            if status in ("confirmed", "no_water_crossing"):
+                out[f"{season}_width_m"] = best_w
+                out[f"{season}_scene"] = it.id
+                out[f"{season}_cloud"] = round(it.properties["eo:cloud_cover"], 1)
+        except Exception as exc:  # noqa: BLE001 — keep batch running; record failure class
             out[f"{season}_status"] = f"error:{type(exc).__name__}"
     return out
 
@@ -111,8 +167,12 @@ def main() -> None:
     for s in SEASONS:
         print(s, out[f"{s}_status"].value_counts().to_dict())
     grp = pd.cut(out.gsw_max_occ, [-1, 9.99, 49.99, 100], labels=["<10", "10-49", ">=50"])
-    print((out.assign(dry=out.dry_status.eq("confirmed"), monsoon=out.monsoon_status.eq("confirmed"))
-           .groupby(grp, observed=True)[["dry", "monsoon"]].mean().round(3)))
+    print(
+        out.assign(dry=out.dry_status.eq("confirmed"), monsoon=out.monsoon_status.eq("confirmed"))
+        .groupby(grp, observed=True)[["dry", "monsoon"]]
+        .mean()
+        .round(3)
+    )
 
 
 if __name__ == "__main__":

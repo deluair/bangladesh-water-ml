@@ -8,6 +8,7 @@ and report the water share within 60 m of the crossing (NDWI > 0) next to Landsa
 from __future__ import annotations
 
 import sys
+
 import numpy as np
 import pandas as pd
 import planetary_computer as pc
@@ -16,13 +17,39 @@ import rasterio
 from rasterio.warp import transform
 from rasterio.windows import from_bounds
 
+STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
 YEAR = 2024
 WINDOWS = {"dry": (f"{YEAR}-01-01/{YEAR}-03-31", 10), "monsoon": (f"{YEAR}-08-01/{YEAR}-10-31", 40)}
 HALF = 150  # metres: chip half-width
 R_WATER = 60  # metres: radius for water share
 
-cat = pystac_client.Client.open("https://planetarycomputer.microsoft.com/api/stac/v1",
-                                modifier=pc.sign_inplace)
+_CATALOG: pystac_client.Client | None = None
+
+
+def get_catalog() -> pystac_client.Client:
+    """Lazily open the Planetary Computer STAC catalog."""
+    global _CATALOG
+    if _CATALOG is None:
+        _CATALOG = pystac_client.Client.open(STAC_URL, modifier=pc.sign_inplace)
+    return _CATALOG
+
+
+def compute_ndwi_water_share(
+    green: np.ndarray,
+    nir: np.ndarray,
+    res: float,
+    radius_m: float = R_WATER,
+) -> float:
+    """Compute share of pixels within radius_m of chip center with NDWI > 0."""
+    g = np.asarray(green, dtype="float32")
+    n = np.asarray(nir, dtype="float32")
+    ndwi = (g - n) / np.maximum(g + n, 1.0)
+    h, w = ndwi.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    mask = ((yy - h / 2) ** 2 + (xx - w / 2) ** 2) * (res**2) <= radius_m**2
+    if not mask.any():
+        return 0.0
+    return round(float((ndwi[mask] > 0).mean()), 3)
 
 
 def chip(item, band: str, lon: float, lat: float) -> tuple[np.ndarray, float]:
@@ -33,41 +60,75 @@ def chip(item, band: str, lon: float, lat: float) -> tuple[np.ndarray, float]:
         return src.read(1, window=win, boundless=True, fill_value=0).astype("float32"), src.res[0]
 
 
-def water_share(lon: float, lat: float, window: str, cloud: int) -> dict:
-    items = list(cat.search(collections=["sentinel-2-l2a"], intersects={"type": "Point", "coordinates": [lon, lat]},
-                            datetime=window, query={"eo:cloud_cover": {"lt": cloud}}).items())
+def water_share(
+    lon: float,
+    lat: float,
+    window: str,
+    cloud: int,
+    catalog: pystac_client.Client | None = None,
+) -> dict:
+    cat = catalog or get_catalog()
+    items = list(
+        cat.search(
+            collections=["sentinel-2-l2a"],
+            intersects={"type": "Point", "coordinates": [lon, lat]},
+            datetime=window,
+            query={"eo:cloud_cover": {"lt": cloud}},
+        ).items()
+    )
     if not items:
-        return {"scene": None, "water_share": None}
+        return {"scene": None, "cloud": None, "water_share": None}
     it = min(items, key=lambda i: i.properties["eo:cloud_cover"])
     g, res = chip(it, "B03", lon, lat)
     n, _ = chip(it, "B08", lon, lat)
-    ndwi = (g - n) / np.maximum(g + n, 1)
-    h, w = ndwi.shape
-    yy, xx = np.mgrid[0:h, 0:w]
-    mask = ((yy - h / 2) ** 2 + (xx - w / 2) ** 2) * res**2 <= R_WATER**2
-    return {"scene": it.id, "cloud": round(it.properties["eo:cloud_cover"], 1),
-            "water_share": round(float((ndwi[mask] > 0).mean()), 3)}
+    return {
+        "scene": it.id,
+        "cloud": round(it.properties["eo:cloud_cover"], 1),
+        "water_share": compute_ndwi_water_share(g, n, res),
+    }
 
 
-def main(n: int = 20) -> None:
-    c = pd.read_csv(sys.argv[1] if len(sys.argv) > 1 else "data/crossings.csv")
+def main(n: int = 20, csv_path: str | None = None) -> None:
+    path = csv_path or (sys.argv[1] if len(sys.argv) > 1 else "data/crossings.csv")
+    c = pd.read_csv(path)
     # stratified pilot: persistent, occasional, and not-seen-by-Landsat crossings
     rng = np.random.default_rng(20260927)
-    parts = [c[c.gsw_max_occ >= 50], c[(c.gsw_max_occ >= 10) & (c.gsw_max_occ < 50)], c[c.gsw_max_occ < 10]]
-    sample = pd.concat([p.iloc[rng.choice(len(p), n // 3 + (i == 2) * (n % 3), replace=False)] for i, p in enumerate(parts)])
+    parts = [
+        c[c.gsw_max_occ >= 50],
+        c[(c.gsw_max_occ >= 10) & (c.gsw_max_occ < 50)],
+        c[c.gsw_max_occ < 10],
+    ]
+    sample = pd.concat(
+        [
+            p.iloc[rng.choice(len(p), min(len(p), n // 3 + (i == 2) * (n % 3)), replace=False)]
+            for i, p in enumerate(parts)
+        ]
+    )
     rows = []
     for _, r in sample.iterrows():
-        row = {"RIVER_ID": r.RIVER_ID, "lat": r.lat, "lon": r.lon, "gsw_max_occ": r.gsw_max_occ, "upland_km2": r.UPLAND_SKM}
+        row = {
+            "RIVER_ID": r.RIVER_ID,
+            "lat": r.lat,
+            "lon": r.lon,
+            "gsw_max_occ": r.gsw_max_occ,
+            "upland_km2": r.UPLAND_SKM,
+        }
         for k, (win, cloud) in WINDOWS.items():
             res = water_share(r.lon, r.lat, win, cloud)
             row[f"{k}_water"] = res["water_share"]
-            row[f"{k}_cloud"] = res.get("cloud")
+            row[f"{k}_cloud"] = res["cloud"]
         rows.append(row)
         print(row, flush=True)
     out = pd.DataFrame(rows)
     out.to_csv("a0_pilot_results.csv", index=False)
-    print(out.groupby(pd.cut(out.gsw_max_occ, [-1, 9.99, 49.99, 100], labels=["<10", "10-49", ">=50"]),
-                      observed=True)[["dry_water", "monsoon_water"]].mean().round(3))
+    print(
+        out.groupby(
+            pd.cut(out.gsw_max_occ, [-1, 9.99, 49.99, 100], labels=["<10", "10-49", ">=50"]),
+            observed=True,
+        )[["dry_water", "monsoon_water"]]
+        .mean()
+        .round(3)
+    )
 
 
 if __name__ == "__main__":

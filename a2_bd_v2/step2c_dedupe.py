@@ -15,30 +15,59 @@ chip); it writes `dedupe_dropped.csv` (id, kept_twin_id) listing the 28 dropped 
 was kept instead. `bd_eval.py` and `bd_finetune.py` additionally exclude any id listed in dedupe_dropped.csv,
 when the file is present, so the final check set used for scoring is 323 - 28 = 295 chips.
 """
+from __future__ import annotations
+
+import sys
+
 import pandas as pd
 
-q = pd.read_csv('qc_decisions.csv')
-kept = q[q.decision == 'keep'].copy()
-parts = kept.id.str.split('_')
-kept['sensing_time'] = parts.str[4]
-kept['tile'] = parts.str[6]
-kept['proc_time'] = parts.str[7]
-kept['chip_num'] = parts.str[8]
-kept['key'] = list(zip(kept.sensing_time, kept.tile, kept.chip_num))
 
-rows = []
-for key, g in kept.groupby('key'):
-    if len(g) == 1:
-        continue
-    g = g.sort_values('proc_time')
-    keep_row = g.iloc[-1]  # latest processing timestamp = current ESA baseline
-    for _, r in g.iloc[:-1].iterrows():
-        rows.append(dict(id=r.id, kept_twin_id=keep_row.id))
+def find_reprocessed_duplicates(qc_df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Identify older ESA-baseline duplicates among QC-kept chips.
 
-dropped = pd.DataFrame(rows, columns=['id', 'kept_twin_id']).sort_values('id').reset_index(drop=True)
-dropped.to_csv('dedupe_dropped.csv', index=False)
+    Returns (dropped_df with columns ['id', 'kept_twin_id'], stats dict).
+    """
+    kept = qc_df[qc_df.decision == "keep"].copy()
+    parts = kept.id.str.split("_")
+    kept["sensing_time"] = parts.str[4]
+    kept["tile"] = parts.str[6]
+    kept["proc_time"] = parts.str[7]
+    kept["chip_num"] = parts.str[8]
+    kept["key"] = list(zip(kept.sensing_time, kept.tile, kept.chip_num))
 
-sizes = kept.groupby('key').size()
-print(f'QC-kept chips: {len(kept)} | unique (sensing time, tile, chip#) keys: {sizes.shape[0]} | '
-      f'duplicate groups: {int((sizes > 1).sum())} | dropped (excess) chips: {len(dropped)} | '
-      f'final check-set size: {len(kept) - len(dropped)}')
+    rows = []
+    for _key, g in kept.groupby("key"):
+        if len(g) == 1:
+            continue
+        g = g.sort_values("proc_time")
+        keep_row = g.iloc[-1]  # latest processing timestamp = current ESA baseline
+        for _, r in g.iloc[:-1].iterrows():
+            rows.append({"id": r.id, "kept_twin_id": keep_row.id})
+
+    dropped = pd.DataFrame(rows, columns=["id", "kept_twin_id"]).sort_values("id").reset_index(drop=True)
+    sizes = kept.groupby("key").size()
+    stats = {
+        "qc_kept": len(kept),
+        "unique_keys": int(sizes.shape[0]),
+        "duplicate_groups": int((sizes > 1).sum()),
+        "dropped": len(dropped),
+        "final_size": len(kept) - len(dropped),
+    }
+    return dropped, stats
+
+
+def main() -> None:
+    qc_csv = sys.argv[1] if len(sys.argv) > 1 else "qc_decisions.csv"
+    out_csv = sys.argv[2] if len(sys.argv) > 2 else "dedupe_dropped.csv"
+    q = pd.read_csv(qc_csv)
+    dropped, stats = find_reprocessed_duplicates(q)
+    dropped.to_csv(out_csv, index=False)
+    print(
+        f"QC-kept chips: {stats['qc_kept']} | unique (sensing time, tile, chip#) keys: {stats['unique_keys']} | "
+        f"duplicate groups: {stats['duplicate_groups']} | dropped (excess) chips: {stats['dropped']} | "
+        f"final check-set size: {stats['final_size']}"
+    )
+
+
+if __name__ == "__main__":
+    main()

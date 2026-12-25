@@ -1,5 +1,10 @@
 a1_full.log
+a0_pilot_results.csv
 __pycache__/
+*.py[cod]
 .ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
 models/*.pt
 release/

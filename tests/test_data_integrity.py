@@ -1,0 +1,157 @@
+"""End-to-end integrity checks for all committed datasets, metrics, and notebooks."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import nbformat
+import pandas as pd
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_crossings_dataset_schema_and_hydrorivers_threshold() -> None:
+    df = pd.read_csv(REPO_ROOT / "data/crossings.csv")
+    assert len(df) == 1675
+    assert df["RIVER_ID"].nunique() == 624
+    assert df["direction"].value_counts().to_dict() == {"into_BD": 961, "out_of_BD": 714}
+    # Official HydroRIVERS v1.0 inclusion rule: catchment >= 10 km^2 OR mean discharge >= 0.1 m^3/s
+    assert ((df["UPLAND_SKM"] >= 10.0) | (df["DIS_AV_CMS"] >= 0.1)).all()
+    assert df["lon"].between(88.0, 93.0).all()
+    assert df["lat"].between(20.5, 26.8).all()
+
+
+def test_sen1floods11_results_tables() -> None:
+    robust = pd.read_csv(REPO_ROOT / "models/a2_results_robust_s1f11.csv")
+    base = pd.read_csv(REPO_ROOT / "models/a2_results_s1f11.csv")
+    assert len(robust) == 6
+    assert len(base) == 2
+
+    s1_test = robust[robust["set"] == "Sen1Floods11 test"].sort_values("seed")
+    bolivia = robust[robust["set"] == "Bolivia hold-out"].sort_values("seed")
+    assert s1_test["unet_iou"].tolist() == [0.665, 0.666, 0.661]
+    assert bolivia["unet_iou"].tolist() == [0.698, 0.697, 0.648]
+    assert s1_test["otsu_iou"].unique().tolist() == [0.21]
+    assert bolivia["otsu_iou"].unique().tolist() == [0.351]
+
+
+def test_checkset_v1_metadata_and_finetune_metrics() -> None:
+    idx1 = pd.read_csv(REPO_ROOT / "a2_bd/index.csv")
+    qc1 = pd.read_csv(REPO_ROOT / "a2_bd/qc_decisions.csv")
+    assert len(idx1) == 78 and len(qc1) == 78
+    assert set(idx1.id) == set(qc1.id)
+    assert qc1.decision.value_counts().to_dict() == {"keep": 61, "reject": 17}
+    assert qc1[qc1.decision == "reject"].reason.value_counts().to_dict() == {
+        "unmasked cumulus": 13,
+        "haze/unmasked cumulus": 4,
+    }
+    kept = idx1[idx1.id.isin(qc1[qc1.decision == "keep"].id)]
+    assert kept.band.value_counts().to_dict() == {"high": 50, "low": 11}
+    assert kept.id.str.extract(r"_(T\d\d[A-Z]{3})_")[0].nunique() == 19
+    assert kept.id.str[3:11].nunique() == 8
+
+    expected_mps = {
+        "tile_s1f11": (0.815, 0.004),
+        "date_s1f11": (0.823, 0.009),
+        "tile_imagenet": (0.814, 0.011),
+        "date_imagenet": (0.809, 0.008),
+    }
+    for name, (exp_mean, exp_sd) in expected_mps.items():
+        df = pd.read_csv(REPO_ROOT / f"a2_bd/bd_finetune_results_{name}.csv")
+        assert len(df) == 183  # 3 seeds x 61 chips
+        totals = df.groupby("seed")[["I", "U"]].sum()
+        per = totals["I"] / totals["U"]
+        assert round(float(per.mean()), 3) == pytest.approx(exp_mean)
+        assert round(float(per.std()), 3) == pytest.approx(exp_sd)
+
+
+def test_checkset_v2_metadata_zero_shot_and_finetune_consistency() -> None:
+    idx1 = pd.read_csv(REPO_ROOT / "a2_bd/index.csv")
+    idx2 = pd.read_csv(REPO_ROOT / "a2_bd_v2/index.csv")
+    qc2 = pd.read_csv(REPO_ROOT / "a2_bd_v2/qc_decisions.csv")
+    dd2 = pd.read_csv(REPO_ROOT / "a2_bd_v2/dedupe_dropped.csv")
+
+    assert len(idx2) == 358 and len(qc2) == 358 and len(dd2) == 28
+    assert set(idx2.id) == set(qc2.id)
+    assert set(idx1.id).isdisjoint(set(idx2.id))
+    assert qc2.decision.value_counts().to_dict() == {"keep": 323, "reject": 35}
+
+    kept_pre = idx2[idx2.id.isin(qc2[qc2.decision == "keep"].id)]
+    kept = kept_pre[~kept_pre.id.isin(set(dd2.id))]
+    assert len(kept) == 295
+    assert kept.band.value_counts().to_dict() == {"high": 264, "low": 31}
+    assert kept.id.str.extract(r"_(T\d\d[A-Z]{3})_")[0].nunique() == 27
+    assert kept.id.str[3:11].nunique() == 36
+    assert kept.s2_datetime.str[:4].value_counts().sort_index().to_dict() == {
+        "2019": 98,
+        "2020": 21,
+        "2021": 26,
+        "2022": 105,
+        "2023": 45,
+    }
+
+    # Zero-shot v2: exact match for both 295 deduped and 323 raw committed rows
+    dropped = set(dd2.id)
+    expected_zs = {
+        "bd_eval_robust_s20260927.csv": (0.273, 0.266),
+        "bd_eval_robust_s1.csv": (0.166, 0.161),
+        "bd_eval_robust_s2.csv": (0.108, 0.106),
+        "bd_eval_l4_model.csv": (0.055, 0.056),
+    }
+    for fname, (exp_295, exp_323) in expected_zs.items():
+        df = pd.read_csv(REPO_ROOT / "a2_bd_v2" / fname)
+        f = df[~df.id.isin(dropped)]
+        assert len(df) == 323 and len(f) == 295
+        assert round(float(f.unet_I.sum() / f.unet_U.sum()), 3) == pytest.approx(exp_295)
+        assert round(float(df.unet_I.sum() / df.unet_U.sum()), 3) == pytest.approx(exp_323)
+        assert round(float(f.otsu_I.sum() / f.otsu_U.sum()), 3) == pytest.approx(0.468)
+        assert round(float(df.otsu_I.sum() / df.otsu_U.sum()), 3) == pytest.approx(0.472)
+
+    # Fine-tune v2: verify 0 cross-fold twin leakage and exact committed metrics (295 deduped & 323 raw)
+    expected_ft = {
+        "tile_s1f11": ((0.800, 0.008), (0.802, 0.008)),
+        "date_s1f11": ((0.804, 0.003), (0.805, 0.003)),
+        "tile_imagenet": ((0.797, 0.004), (0.799, 0.004)),
+        "date_imagenet": ((0.806, 0.002), (0.807, 0.002)),
+    }
+    for name, ((m295, s295), (m323, s323)) in expected_ft.items():
+        df = pd.read_csv(REPO_ROOT / f"a2_bd_v2/bd_finetune_results_{name}.csv")
+        assert len(df) == 969  # 3 seeds x 323 chips
+        # Verify every reprocessed twin landed in the same fold (0 cross-fold leakage)
+        fold_map = df[df.seed == 1].set_index("id")["fold"]
+        assert all(fold_map[r.id] == fold_map[r.kept_twin_id] for _, r in dd2.iterrows())
+
+        f = df[~df.id.isin(dropped)]
+        per_295 = f.groupby("seed")[["I", "U"]].sum()
+        iou_295 = per_295["I"] / per_295["U"]
+        per_323 = df.groupby("seed")[["I", "U"]].sum()
+        iou_323 = per_323["I"] / per_323["U"]
+        assert round(float(iou_295.mean()), 3) == pytest.approx(m295)
+        assert round(float(iou_295.std()), 3) == pytest.approx(s295)
+        assert round(float(iou_323.mean()), 3) == pytest.approx(m323)
+        assert round(float(iou_323.std()), 3) == pytest.approx(s323)
+
+
+def test_notebooks_are_valid_and_builders_work() -> None:
+    nb_files = sorted((REPO_ROOT / "notebooks").glob("*.ipynb"))
+    assert len(nb_files) == 5
+    for p in nb_files:
+        nb = nbformat.read(p, as_version=4)
+        assert len(nb.cells) >= 6
+        # Must also round-trip cleanly as strict JSON
+        json.loads(p.read_text(encoding="utf-8"))
+
+    sys.path.insert(0, str(REPO_ROOT / "notebooks/a2"))
+    import build_nb  # noqa: E402
+    import build_nb03  # noqa: E402
+
+    nb02 = build_nb.build_notebook()
+    nb03_v1 = build_nb03.build_notebook("v1")
+    nb03_v2 = build_nb03.build_notebook("v2")
+    assert len(nb02.cells) == 8
+    assert len(nb03_v1.cells) == 8
+    assert len(nb03_v2.cells) == 8
+    assert "dedupe_dropped.csv" in "".join(nb03_v2.cells[3].source)
+    assert "dedupe_dropped.csv" not in "".join(nb03_v1.cells[3].source)
