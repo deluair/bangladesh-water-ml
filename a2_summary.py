@@ -125,12 +125,18 @@ def summarize_a2(repo_root: str | Path = ".") -> dict:
     for name in FINETUNE_VARIANTS:
         df = pd.read_csv(v2_dir / f"bd_finetune_results_{name}.csv")
         twin_same_by_seed = {}
+        twin_present_by_seed = {}
         for sd in sorted(df.seed.unique()):
             fold_map = df[df.seed == sd].set_index("id")["fold"]
-            twin_same_by_seed[int(sd)] = int(
-                sum(fold_map[r.id] == fold_map[r.kept_twin_id] for _, r in dd2_df.iterrows())
-            )
+            present = [
+                (r.id, r.kept_twin_id)
+                for _, r in dd2_df.iterrows()
+                if r.id in fold_map.index and r.kept_twin_id in fold_map.index
+            ]
+            twin_present_by_seed[int(sd)] = len(present)
+            twin_same_by_seed[int(sd)] = int(sum(fold_map[a] == fold_map[b] for a, b in present))
         twin_same_fold = min(twin_same_by_seed.values()) if twin_same_by_seed else 0
+        twin_pairs_present = min(twin_present_by_seed.values()) if twin_present_by_seed else 0
         f = df[~df.id.isin(dropped2)].copy()
         v2_frames[name] = f
         m = f.merge(idx2[["id", "band"]], on="id")
@@ -138,6 +144,7 @@ def summarize_a2(repo_root: str | Path = ".") -> dict:
             "deduped_295": _seed_pooled_stats(f),
             "raw_323": _seed_pooled_stats(df),
             "twin_same_fold": twin_same_fold,
+            "twin_pairs_present": twin_pairs_present,
             "by_band_295": {b: _pooled_iou(g["I"], g["U"]) for b, g in m.groupby("band")},
         }
 
@@ -165,17 +172,24 @@ def summarize_a2(repo_root: str | Path = ".") -> dict:
         ot_iou = ot_cl["otsu_I"].div(ot_cl["otsu_U"].where(ot_cl["otsu_U"] > 0))
 
         common = s1_iou.dropna().index.intersection(ot_iou.dropna().index).intersection(im_iou.dropna().index)
-        t_otsu = stats.ttest_rel(s1_iou.loc[common], ot_iou.loc[common])
-        t_init = stats.ttest_rel(s1_iou.loc[common], im_iou.loc[common])
+        if len(common) >= 2:
+            t_otsu = stats.ttest_rel(s1_iou.loc[common], ot_iou.loc[common])
+            t_init = stats.ttest_rel(s1_iou.loc[common], im_iou.loc[common])
+            t_vs_otsu, p_vs_otsu = float(t_otsu.statistic), float(t_otsu.pvalue)
+            t_vs_init, p_vs_init = float(t_init.statistic), float(t_init.pvalue)
+        else:
+            t_vs_otsu = p_vs_otsu = t_vs_init = p_vs_init = float("nan")
         cluster_tests[split] = {
             "n_clusters": int(len(common)),
             "s1f11_beats_otsu": int((s1_iou.loc[common] > ot_iou.loc[common]).sum()),
-            "mean_diff_vs_otsu": float((s1_iou.loc[common] - ot_iou.loc[common]).mean()),
-            "t_vs_otsu": float(t_otsu.statistic),
-            "p_vs_otsu": float(t_otsu.pvalue),
-            "mean_diff_s1f11_vs_imagenet": float((s1_iou.loc[common] - im_iou.loc[common]).mean()),
-            "t_s1f11_vs_imagenet": float(t_init.statistic),
-            "p_s1f11_vs_imagenet": float(t_init.pvalue),
+            "mean_diff_vs_otsu": float((s1_iou.loc[common] - ot_iou.loc[common]).mean()) if len(common) else float("nan"),
+            "t_vs_otsu": t_vs_otsu,
+            "p_vs_otsu": p_vs_otsu,
+            "mean_diff_s1f11_vs_imagenet": (
+                float((s1_iou.loc[common] - im_iou.loc[common]).mean()) if len(common) else float("nan")
+            ),
+            "t_s1f11_vs_imagenet": t_vs_init,
+            "p_s1f11_vs_imagenet": p_vs_init,
         }
 
     return {
@@ -226,7 +240,8 @@ def main() -> None:
         d295, d323, b = vals["deduped_295"], vals["raw_323"], vals["by_band_295"]
         print(
             f"  {name:14s}: {d295['mean']:.3f} +- {d295['sd']:.3f} / {d323['mean']:.3f} +- {d323['sd']:.3f} "
-            f"(high={b['high']:.3f}, low={b['low']:.3f}, twin_same_fold={vals['twin_same_fold']}/28)"
+            f"(high={b['high']:.3f}, low={b['low']:.3f}, "
+            f"twin_same_fold={vals['twin_same_fold']}/{vals['twin_pairs_present']})"
         )
 
     print("\n--- v2 Cluster-Level Paired Inference (295 unique chips) ---")

@@ -7,7 +7,8 @@ import pandas as pd
 
 
 def _safe_median(series: pd.Series) -> float:
-    return float(series.median()) if len(series) > 0 else float("nan")
+    valid = pd.to_numeric(series, errors="coerce").dropna()
+    return float(valid.median()) if len(valid) > 0 else float("nan")
 
 
 def summarize_a1(results_path: str = "a1_results.csv") -> dict:
@@ -72,8 +73,10 @@ def summarize_a1(results_path: str = "a1_results.csv") -> dict:
         "rivers_either_confirmed": int(g.anyc.sum()),
         "median_width_dry_m": _safe_median(d.loc[d.dry_c, "dry_width_m"]),
         "median_width_monsoon_m": _safe_median(d.loc[d.monsoon_c, "monsoon_width_m"]),
-        "confirmed_zero_width_dry": int((d.dry_c & d["dry_width_m"].eq(0)).sum()),
-        "confirmed_zero_width_monsoon": int((d.monsoon_c & d["monsoon_width_m"].eq(0)).sum()),
+        "confirmed_zero_width_dry": int((d.dry_c & pd.to_numeric(d["dry_width_m"], errors="coerce").eq(0)).sum()),
+        "confirmed_zero_width_monsoon": int(
+            (d.monsoon_c & pd.to_numeric(d["monsoon_width_m"], errors="coerce").eq(0)).sum()
+        ),
         "gsw_table": g.groupby("cls", observed=True)[["dry", "mon", "anyc"]].agg(["sum", "count"]),
         "division_table": d.groupby("division")[["dry_c", "monsoon_c"]].sum(),
         "direction_table": direction_table,

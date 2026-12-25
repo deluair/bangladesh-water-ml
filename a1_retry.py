@@ -1,7 +1,9 @@
 """Re-run rows whose status starts with 'error' (or optionally 'nodata') in a1_results.csv, patching in place."""
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 
 import pandas as pd
 
@@ -48,7 +50,11 @@ def retry_results(
             col = f"{season}_{field}"
             if col in out.columns:
                 out[col] = pd.to_numeric(out[col], errors="coerce").astype("float64")
-    c = pd.read_csv(crossings_path).loc[bad_idx]
+    crossings_df = pd.read_csv(crossings_path)
+    missing = bad_idx.difference(crossings_df.index)
+    if len(missing) > 0:
+        raise KeyError(f"Retry indices missing from {crossings_path}: {list(missing[:5])}")
+    c = crossings_df.loc[bad_idx]
     border, bd = a1.load_border(raw_dir)
     for r in c.itertuples():
         seasons = [s for s, flag in (("dry", bool(dry_bad.loc[r.Index])), ("monsoon", bool(mon_bad.loc[r.Index]))) if flag]
@@ -58,7 +64,16 @@ def retry_results(
                 col = f"{season}_{field}"
                 if col in out.columns and col in updated:
                     out.loc[r.Index, col] = updated[col]
-    out.to_csv(results_path, index=True)
+    parent_dir = os.path.dirname(os.path.abspath(results_path)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".a1_retry_", suffix=".csv", dir=parent_dir)
+    os.close(fd)
+    try:
+        out.to_csv(tmp_path, index=True)
+        os.replace(tmp_path, results_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
     for s in a1.SEASONS:
         print(s, out[f"{s}_status"].value_counts().to_dict())
     return out

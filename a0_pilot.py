@@ -80,6 +80,17 @@ def chip(item, band: str, lon: float, lat: float) -> tuple[np.ndarray, float]:
         return src.read(1, window=win, boundless=True, fill_value=0).astype("float32"), src.res[0]
 
 
+def _valid_cloud_cover(item) -> float | None:
+    raw = item.properties.get("eo:cloud_cover")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if np.isfinite(val) else None
+
+
 def water_share(
     lon: float,
     lat: float,
@@ -88,24 +99,24 @@ def water_share(
     catalog: pystac_client.Client | None = None,
 ) -> dict:
     cat = catalog or get_catalog()
-    items = [
-        i
-        for i in cat.search(
-            collections=["sentinel-2-l2a"],
-            intersects={"type": "Point", "coordinates": [lon, lat]},
-            datetime=window,
-            query={"eo:cloud_cover": {"lt": cloud}},
-        ).items()
-        if i.properties.get("eo:cloud_cover") is not None and np.isfinite(float(i.properties["eo:cloud_cover"]))
-    ]
-    if not items:
+    candidates = []
+    for i in cat.search(
+        collections=["sentinel-2-l2a"],
+        intersects={"type": "Point", "coordinates": [lon, lat]},
+        datetime=window,
+        query={"eo:cloud_cover": {"lt": cloud}},
+    ).items():
+        cc = _valid_cloud_cover(i)
+        if cc is not None:
+            candidates.append((cc, i))
+    if not candidates:
         return {"scene": None, "cloud": None, "water_share": None}
-    it = min(items, key=lambda i: float(i.properties["eo:cloud_cover"]))
+    best_cc, it = min(candidates, key=lambda pair: pair[0])
     g, res = chip(it, "B03", lon, lat)
     n, _ = chip(it, "B08", lon, lat)
     return {
         "scene": it.id,
-        "cloud": round(it.properties["eo:cloud_cover"], 1),
+        "cloud": round(best_cc, 1),
         "water_share": compute_ndwi_water_share(g, n, res),
     }
 

@@ -588,3 +588,61 @@ def test_step2c_dedupe_rejects_exact_duplicate_ids_and_step3_stretch_guards() ->
     assert stretched.dtype == np.uint8 and stretched[0, 0] == 0 and stretched[1, 1] == 255
     with pytest.raises(ValueError, match="Percentile bounds"):
         step3_qc.stretch(u16, lo=90, hi=10)
+
+
+def test_step1_search_naive_utc_malformed_items_and_24h_cap() -> None:
+    """Both v1 and v2 step1_search helpers must normalize naive/z timestamps, skip malformed items, and cap at 24h."""
+    import importlib.util
+
+    v2_spec = importlib.util.spec_from_file_location("step1_search_v2", REPO_ROOT / "a2_bd_v2/step1_search.py")
+    assert v2_spec is not None and v2_spec.loader is not None
+    step1_v2 = importlib.util.module_from_spec(v2_spec)
+    v2_spec.loader.exec_module(step1_v2)
+
+    s2_geom = box(90.0, 23.0, 91.0, 24.0)
+    for mod in (step1_search, step1_v2):
+        # Naive and lowercase 'z' timestamps must both parse as UTC-aware and subtract without TypeError
+        dt_z = mod.parse_iso_utc("2024-09-12T04:00:00z")
+        dt_naive = mod.parse_iso_utc("2024-09-12T07:00:00")
+        assert abs((dt_naive - dt_z).total_seconds()) == pytest.approx(10800.0)
+
+        items = [
+            SimpleNamespace(id="S1_NO_GEOM", properties={"datetime": "2024-09-12T04:30:00Z"}, geometry=None),
+            SimpleNamespace(id="S1_NO_DT", properties={}, geometry=mapping(s2_geom)),
+            SimpleNamespace(
+                id="S1_TOO_FAR_TIME",
+                properties={"datetime": "2024-09-13T10:00:00Z"},  # 30h > 24h cap
+                geometry=mapping(s2_geom),
+            ),
+            SimpleNamespace(
+                id="S1_VALID_NAIVE",
+                properties={"datetime": "2024-09-12T10:00:00"},  # naive UTC, 6h gap
+                geometry=mapping(s2_geom),
+            ),
+        ]
+        best, gap = mod.select_nearest_s1(dt_z, s2_geom, items)
+        assert best is not None and best.id == "S1_VALID_NAIVE"
+        assert gap == pytest.approx(6.0)
+
+        # If all intersecting items exceed max_gap_hours, return (None, None)
+        none_best, none_gap = mod.select_nearest_s1(dt_z, s2_geom, items[:3], max_gap_hours=24.0)
+        assert none_best is None and none_gap is None
+
+
+def test_step3_qc_inf_consistency_and_path_traversal_guard(tmp_path: Path) -> None:
+    """Non-finite values (+inf, -inf, NaN) must all map to black (0), and build_strip must block unsafe chip IDs."""
+    arr = np.array([[np.inf, -np.inf], [np.nan, -12.5]], dtype="float32")
+    st = step3_qc.stretch(arr)
+    assert st[0, 0] == 0 and st[0, 1] == 0 and st[1, 0] == 0
+
+    vv_im = np.array(step3_qc.vv_gray(arr, size=2))
+    assert tuple(vv_im[0, 0]) == (0, 0, 0)
+    assert tuple(vv_im[0, 1]) == (0, 0, 0)
+    assert tuple(vv_im[1, 0]) == (0, 0, 0)
+    assert vv_im[1, 1, 0] > 100  # -12.5 dB is midpoint of [-25, 0] -> ~127
+
+    for bad_id in ("", "../escape", "sub/chip", "a\\b"):
+        with pytest.raises(ValueError, match="Unsafe chip_id"):
+            step3_qc.build_strip(bad_id, out_qc=str(tmp_path), size=16)
+    with pytest.raises(ValueError, match="positive"):
+        step3_qc.vv_gray(arr, size=0)

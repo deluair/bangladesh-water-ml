@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import planetary_computer as pc
 import pystac_client
@@ -25,20 +25,34 @@ WINDOWS = [
 
 
 def parse_iso_utc(ts: str) -> datetime:
-    """Parse ISO-8601 UTC timestamp cleanly on Python 3.9+."""
-    return datetime.fromisoformat(ts[:-1] + "+00:00" if ts.endswith("Z") else ts)
+    """Parse ISO-8601 timestamp into timezone-aware UTC cleanly on Python 3.9+."""
+    norm = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
+    dt = datetime.fromisoformat(norm)
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
-def select_nearest_s1(s2_dt: datetime, s2_geom, s1_items) -> tuple[object | None, float | None]:
+def select_nearest_s1(
+    s2_dt: datetime,
+    s2_geom,
+    s1_items,
+    max_gap_hours: float | None = 24.0,
+) -> tuple[object | None, float | None]:
     """Return the spatially intersecting S1 item nearest in time to s2_dt and its gap in hours."""
+    s2_utc = s2_dt.replace(tzinfo=timezone.utc) if s2_dt.tzinfo is None else s2_dt.astimezone(timezone.utc)
     best = None
     best_gap: float | None = None
     for s1 in s1_items:
-        s1_dt = parse_iso_utc(s1.properties["datetime"])
-        s1_geom = shape(s1.geometry)
-        if not s1_geom.intersects(s2_geom):
+        ts = s1.properties.get("datetime") if getattr(s1, "properties", None) else None
+        geom = getattr(s1, "geometry", None)
+        if not ts or geom is None:
             continue
-        gap = abs((s1_dt - s2_dt).total_seconds()) / 3600.0
+        s1_dt = parse_iso_utc(ts)
+        s1_geom = shape(geom)
+        if s1_geom.is_empty or not s1_geom.intersects(s2_geom):
+            continue
+        gap = abs((s1_dt - s2_utc).total_seconds()) / 3600.0
+        if max_gap_hours is not None and gap > max_gap_hours:
+            continue
         if best_gap is None or gap < best_gap:
             best_gap = gap
             best = s1

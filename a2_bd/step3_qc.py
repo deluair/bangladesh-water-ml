@@ -13,35 +13,50 @@ ROWS_PER_SHEET = 8
 LABEL_W = 140
 
 
+def _validate_size(size: int) -> int:
+    if size <= 0:
+        raise ValueError(f"Panel size must be positive, got {size}")
+    return size
+
+
+def _validate_chip_id(chip_id: str) -> str:
+    if not chip_id or "/" in chip_id or "\\" in chip_id or ".." in chip_id:
+        raise ValueError(f"Unsafe chip_id for filesystem path: {chip_id!r}")
+    return chip_id
+
+
 def stretch(arr: np.ndarray, lo: float = 2, hi: float = 98) -> np.ndarray:
     if not (0 <= lo <= hi <= 100):
         raise ValueError(f"Percentile bounds must satisfy 0 <= lo <= hi <= 100, got ({lo}, {hi})")
     a = np.asarray(arr, dtype="float32")
-    valid = a[np.isfinite(a)]
+    finite = np.isfinite(a)
+    valid = a[finite]
     if valid.size == 0:
         return np.zeros(a.shape, dtype="uint8")
     p_lo, p_hi = np.percentile(valid, [lo, hi])
     if p_hi <= p_lo:
         p_hi = p_lo + 1.0
-    out = np.clip((a - p_lo) / (p_hi - p_lo), 0, 1)
-    out = np.nan_to_num(out, nan=0.0)
+    out = np.where(finite, np.clip((a - p_lo) / (p_hi - p_lo), 0.0, 1.0), 0.0)
     return (out * 255).astype("uint8")
 
 
 def to_img(r: np.ndarray, g: np.ndarray, b: np.ndarray, size: int = PANEL) -> Image.Image:
+    _validate_size(size)
     rgb = np.stack([stretch(r), stretch(g), stretch(b)], axis=-1)
     return Image.fromarray(rgb).resize((size, size), Image.BILINEAR)
 
 
 def vv_gray(vv_db: np.ndarray, size: int = PANEL) -> Image.Image:
+    _validate_size(size)
     v = np.asarray(vv_db, dtype="float32")
-    a = np.clip((v - (-25.0)) / (0.0 - (-25.0)), 0, 1)
-    a = np.nan_to_num(a, nan=0.0)
+    finite = np.isfinite(v)
+    a = np.where(finite, np.clip((v - (-25.0)) / (0.0 - (-25.0)), 0.0, 1.0), 0.0)
     g = (a * 255).astype("uint8")
     return Image.fromarray(np.stack([g, g, g], axis=-1)).resize((size, size), Image.BILINEAR)
 
 
 def label_img(label: np.ndarray, size: int = PANEL) -> Image.Image:
+    _validate_size(size)
     h, w = label.shape
     rgb = np.zeros((h, w, 3), dtype="uint8")
     rgb[label == 0] = (255, 255, 255)
@@ -51,6 +66,8 @@ def label_img(label: np.ndarray, size: int = PANEL) -> Image.Image:
 
 
 def build_strip(chip_id: str, out_qc: str = OUT_QC, size: int = PANEL) -> Image.Image:
+    _validate_chip_id(chip_id)
+    _validate_size(size)
     npz_path = os.path.join(out_qc, f".cache_{chip_id}.npz")
     with np.load(npz_path) as d:
         b02, b03, b04, b08, b11 = d["b02"], d["b03"], d["b04"], d["b08"], d["b11"]

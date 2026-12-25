@@ -379,3 +379,76 @@ def test_a1_retry_patches_all_nan_scene_column_on_pandas3(
     assert out.loc[0, "monsoon_scene"] == "S2A_MSIL2A_20240901T042701"
     assert out.loc[0, "monsoon_width_m"] == pytest.approx(140.0)
     assert out.loc[0, "monsoon_cloud"] == pytest.approx(8.2)
+
+
+def test_a1_empty_bd_geom_nonnumeric_cloud_atomic_retry_and_safe_summary_median(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty bd_geom, string cloud_cover, missing retry indices, and all-NaN summary widths must fail/handle cleanly."""
+    from types import SimpleNamespace
+
+    from shapely.geometry import Polygon
+
+    transform, center, border, _bd = _synthetic_chip_grid()
+    g = np.full((100, 100), 600.0, dtype="float32")
+    n = np.full((100, 100), 2200.0, dtype="float32")
+    g[47:53, 20:80] = 2400.0
+    n[47:53, 20:80] = 400.0
+
+    # Empty Bangladesh polygon must not raise ValueError inside rasterio.features.rasterize
+    assert a1_border_water.classify_crossing_chip(g, n, transform, border, Polygon(), center) == (
+        "no_water_crossing",
+        0,
+    )
+
+    # Non-numeric/boolean cloud_cover values must be skipped; string numeric values parsed safely
+    items = [
+        SimpleNamespace(id="S2_BAD_STR", properties={"eo:cloud_cover": "N/A"}),
+        SimpleNamespace(id="S2_BOOL", properties={"eo:cloud_cover": True}),
+        SimpleNamespace(id="S2_STR_NUM", properties={"eo:cloud_cover": "4.26"}),
+    ]
+    fake_cat = SimpleNamespace(search=lambda **_kw: SimpleNamespace(items=lambda: iter(items)))
+    picked = a1_border_water.scene(90.0, 25.0, "2024-01-01/2024-03-31", 10, catalog=fake_cat)
+    assert picked is not None and picked.id == "S2_STR_NUM"
+    monkeypatch.setattr(a0_pilot, "chip", lambda _it, band, _lon, _lat: (g[:10, :10] if band == "B03" else n[:10, :10], 10.0))
+    ws = a0_pilot.water_share(90.0, 25.0, "2024-01-01/2024-03-31", 10, catalog=fake_cat)
+    assert ws["scene"] == "S2_STR_NUM" and ws["cloud"] == pytest.approx(4.3)
+
+    # Missing retry indices in crossings.csv must fail fast with KeyError before loading shapefiles
+    bad_results = pd.DataFrame(
+        {
+            "dry_status": ["error:TimeoutError"],
+            "monsoon_status": ["confirmed"],
+        },
+        index=[9999],
+    )
+    r_csv = tmp_path / "bad_results.csv"
+    c_csv = tmp_path / "small_crossings.csv"
+    bad_results.to_csv(r_csv, index=True)
+    pd.DataFrame({"HYRIV_ID": [1], "RIVER_ID": [10], "lon": [90.0], "lat": [25.0]}).to_csv(c_csv, index=False)
+    with pytest.raises(KeyError, match="Retry indices missing"):
+        a1_retry.retry_results("unused_raw", results_path=str(r_csv), crossings_path=str(c_csv))
+
+    # _safe_median and summarize_a1 must handle all-NaN / object-typed width columns cleanly
+    assert np.isnan(a1_summary._safe_median(pd.Series(["bad", np.nan], dtype="object")))
+    synth = pd.DataFrame(
+        {
+            "HYRIV_ID": [1],
+            "RIVER_ID": [10],
+            "direction": ["into_BD"],
+            "ORD_STRA": [4],
+            "division": ["Rangpur"],
+            "gsw_max_occ": [55.0],
+            "UPLAND_SKM": [100.0],
+            "dry_status": ["confirmed"],
+            "dry_width_m": ["0"],
+            "monsoon_status": ["confirmed"],
+            "monsoon_width_m": [np.nan],
+        }
+    )
+    s_csv = tmp_path / "synth_a1.csv"
+    synth.to_csv(s_csv, index=False)
+    s_out = a1_summary.summarize_a1(str(s_csv))
+    assert s_out["confirmed_zero_width_dry"] == 1
+    assert s_out["median_width_dry_m"] == pytest.approx(0.0)
+    assert np.isnan(s_out["median_width_monsoon_m"])

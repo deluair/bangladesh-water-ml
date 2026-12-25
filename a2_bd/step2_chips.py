@@ -77,6 +77,8 @@ def sample_window(vrt_dict: dict, transform, size: int) -> dict[str, np.ndarray]
                 out_shape=(size, size),
                 window=win,
                 resampling=resampling,
+                boundless=True,
+                fill_value=0,
                 out_dtype="float32",
             )
             arr = data.astype("float32")
@@ -120,7 +122,7 @@ def build_chip_arrays(
         | (b11 <= 0)
         | ~np.isfinite(b11)
     )
-    scl_int = np.where(np.isfinite(scl), scl, 0).astype(int)
+    scl_int = np.rint(np.where(np.isfinite(scl), scl, 0)).astype(int)
     scl_bad = np.isin(scl_int, list(NODATA_SCL))
 
     with np.errstate(invalid="ignore", divide="ignore"):

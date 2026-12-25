@@ -321,6 +321,94 @@ def test_readme_primary_source_dec2026_benchmarks_and_counts() -> None:
         "USD 488 million",
         "17 river stations",
         "16 rain gauges",
-        "40-test",
+        "45-test",
+        "deluair/bd-open-data@115a61c",
     ):
         assert token in readme, f"Expected verified token missing from README.md: {token}"
+
+
+def test_a2_summary_post_dedupe_v2_and_small_cluster_guard(tmp_path: Path) -> None:
+    """summarize_a2() must work on post-dedupe v2 fine-tune CSVs (295 chips) without KeyError on dropped twins."""
+    import shutil
+
+    import numpy as np
+
+    import a2_summary
+
+    # Mirror the committed CSV artifacts into tmp_path and strip the 28 dropped twins from v2 fine-tune CSVs
+    for sub in ("models", "a2_bd", "a2_bd_v2"):
+        (tmp_path / sub).mkdir()
+    for p in (REPO_ROOT / "models").glob("*.csv"):
+        shutil.copy2(p, tmp_path / "models" / p.name)
+    for sub in ("a2_bd", "a2_bd_v2"):
+        for p in (REPO_ROOT / sub).glob("*.csv"):
+            shutil.copy2(p, tmp_path / sub / p.name)
+
+    dropped = set(pd.read_csv(tmp_path / "a2_bd_v2/dedupe_dropped.csv").id)
+    for name in a2_summary.FINETUNE_VARIANTS:
+        p = tmp_path / f"a2_bd_v2/bd_finetune_results_{name}.csv"
+        df = pd.read_csv(p)
+        df[~df.id.isin(dropped)].to_csv(p, index=False)
+
+    s = a2_summary.summarize_a2(tmp_path)
+    for name in a2_summary.FINETUNE_VARIANTS:
+        assert s["v2_finetune"][name]["twin_pairs_present"] == 0
+        assert s["v2_finetune"][name]["twin_same_fold"] == 0
+        assert s["v2_finetune"][name]["deduped_295"]["mean"] == pytest.approx(
+            s["v2_finetune"][name]["raw_323"]["mean"]
+        )
+
+    # Degenerate single-cluster case (< 2 clusters) must return NaN t-stat/p-value cleanly
+    one_tile_id = pd.read_csv(tmp_path / "a2_bd_v2/bd_finetune_results_tile_s1f11.csv").id.iloc[0]
+    for name in ("tile_s1f11", "tile_imagenet"):
+        p = tmp_path / f"a2_bd_v2/bd_finetune_results_{name}.csv"
+        df = pd.read_csv(p)
+        df[df.id == one_tile_id].to_csv(p, index=False)
+    s_small = a2_summary.summarize_a2(tmp_path)
+    assert s_small["v2_cluster_tests"]["tile"]["n_clusters"] == 1
+    assert np.isnan(s_small["v2_cluster_tests"]["tile"]["t_vs_otsu"])
+    assert np.isnan(s_small["v2_cluster_tests"]["tile"]["p_vs_otsu"])
+
+
+def test_readme_atlas_parts_12_13_15_arithmetic_invariants() -> None:
+    """Re-derive every Part 12, 13, and 15 external benchmark ratio cited in README.md."""
+    import math
+
+    # Part 12: World Bank Pink Sheet (Nov 2026 actuals) & Global Climate Finance
+    assert round((512.0 - 368.0) / 368.0 * 100, 2) == pytest.approx(39.13)
+    assert round((414.4 - 856.9) / 856.9 * 100, 2) == pytest.approx(-51.64)
+    assert round((414.4 - 409.3) / 409.3 * 100, 2) == pytest.approx(1.25)
+    assert round((779.8 - 708.3) / 708.3 * 100, 2) == pytest.approx(10.09)
+    assert round(488.0 / 22_000.0 * 100, 2) == pytest.approx(2.22)
+    assert round(7.6 / 22.0 * 100, 2) == pytest.approx(34.55)
+    ncqg_gap = 1300.0 - 460.0
+    assert ncqg_gap == pytest.approx(840.0)
+
+    # Part 15: Rural share, ND-GAIN 2026 formula, WRI 2026 geometric mean, DGHS Dengue CFR
+    assert round(100.0 - 33.24, 2) == pytest.approx(66.76)
+    nd_gap = 0.284277 - 0.543534
+    assert round(nd_gap, 4) == pytest.approx(-0.2593)
+    assert round((nd_gap + 1.0) * 50.0, 2) == pytest.approx(37.04)
+    assert round(math.sqrt(15.91 * 41.51), 2) == pytest.approx(25.70)
+    assert round(565 / 194_786 * 100, 4) == pytest.approx(0.2901)
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for token in (
+        "USD 512.00/mt",
+        "+39.13% YoY",
+        "USD 414.40/mt",
+        "USD 779.80/mt",
+        "2,999.9 MMT",
+        "32.6%",
+        "265.7 million",
+        "175.69 million",
+        "177.82 million",
+        "66.76%",
+        "37.04",
+        "14 / 193",
+        "194,786",
+        "0.2901%",
+        "USD 22.0 billion",
+        "USD 840 billion/yr",
+    ):
+        assert token in readme, f"Expected verified Part 12/13/15 token missing from README.md: {token}"

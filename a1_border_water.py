@@ -59,6 +59,17 @@ def load_border(raw: str) -> tuple[gpd.GeoSeries, gpd.GeoSeries]:
     )
 
 
+def _valid_cloud_cover(item) -> float | None:
+    raw = item.properties.get("eo:cloud_cover")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if np.isfinite(val) else None
+
+
 def scene(
     lon: float,
     lat: float,
@@ -67,18 +78,18 @@ def scene(
     catalog: pystac_client.Client | None = None,
 ):
     cat = catalog or get_catalog()
-    items = [
-        i
-        for i in cat.search(
-            collections=["sentinel-2-l2a"],
-            intersects={"type": "Point", "coordinates": [lon, lat]},
-            datetime=window,
-            filter_lang="cql2-json",
-            filter={"op": "<", "args": [{"property": "eo:cloud_cover"}, cloud]},
-        ).items()
-        if i.properties.get("eo:cloud_cover") is not None and np.isfinite(float(i.properties["eo:cloud_cover"]))
-    ]
-    return min(items, key=lambda i: float(i.properties["eo:cloud_cover"])) if items else None
+    candidates = []
+    for i in cat.search(
+        collections=["sentinel-2-l2a"],
+        intersects={"type": "Point", "coordinates": [lon, lat]},
+        datetime=window,
+        filter_lang="cql2-json",
+        filter={"op": "<", "args": [{"property": "eo:cloud_cover"}, cloud]},
+    ).items():
+        cc = _valid_cloud_cover(i)
+        if cc is not None:
+            candidates.append((cc, i))
+    return min(candidates, key=lambda pair: pair[0])[1] if candidates else None
 
 
 def classify_crossing_chip(
@@ -133,6 +144,8 @@ def classify_crossing_chip(
         return "border_outside_search", 0
 
     bline = rasterize([(near.buffer(px_m), 1)], out_shape=g.shape, transform=transform, fill=0).astype(bool)
+    if bd_geom is None or bd_geom.is_empty:
+        return "no_water_crossing", 0
     inside = rasterize([(bd_geom, 1)], out_shape=g.shape, transform=transform, fill=0).astype(bool)
 
     best_w, confirmed = 0, False
@@ -184,7 +197,8 @@ def one(
             if status in ("confirmed", "no_water_crossing"):
                 out[f"{season}_width_m"] = best_w
                 out[f"{season}_scene"] = it.id
-                out[f"{season}_cloud"] = round(it.properties["eo:cloud_cover"], 1)
+                cc = _valid_cloud_cover(it)
+                out[f"{season}_cloud"] = round(cc, 1) if cc is not None else np.nan
         except Exception as exc:  # noqa: BLE001 — keep batch running; record failure class
             out[f"{season}_status"] = f"error:{type(exc).__name__}"
     return out
