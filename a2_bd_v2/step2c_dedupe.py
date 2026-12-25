@@ -28,7 +28,21 @@ def find_reprocessed_duplicates(qc_df: pd.DataFrame) -> tuple[pd.DataFrame, dict
     Returns (dropped_df with columns ['id', 'kept_twin_id'], stats dict).
     """
     kept = qc_df[qc_df.decision == "keep"].copy()
-    parts = kept.id.str.split("_")
+    if kept.empty:
+        return pd.DataFrame(columns=["id", "kept_twin_id"]), {
+            "qc_kept": 0,
+            "unique_keys": 0,
+            "duplicate_groups": 0,
+            "dropped": 0,
+            "final_size": 0,
+        }
+
+    parts = kept.id.astype(str).str.split("_")
+    bad_mask = parts.str.len() != 9
+    if bad_mask.any():
+        bad_ids = kept.loc[bad_mask, "id"].tolist()[:5]
+        raise ValueError(f"Expected 9 '_'-delimited fields in chip IDs, got malformed IDs: {bad_ids}")
+
     kept["sensing_time"] = parts.str[4]
     kept["tile"] = parts.str[6]
     kept["proc_time"] = parts.str[7]
@@ -39,9 +53,13 @@ def find_reprocessed_duplicates(qc_df: pd.DataFrame) -> tuple[pd.DataFrame, dict
     for _key, g in kept.groupby("key"):
         if len(g) == 1:
             continue
-        g = g.sort_values("proc_time")
+        g = g.sort_values("proc_time", kind="mergesort")
         keep_row = g.iloc[-1]  # latest processing timestamp = current ESA baseline
+        keep_parts = keep_row.id.split("_")
         for _, r in g.iloc[:-1].iterrows():
+            drop_parts = r.id.split("_")
+            if drop_parts[:7] != keep_parts[:7] or drop_parts[8] != keep_parts[8]:
+                raise ValueError(f"Twin metadata mismatch between {r.id} and {keep_row.id}")
             rows.append({"id": r.id, "kept_twin_id": keep_row.id})
 
     dropped = pd.DataFrame(rows, columns=["id", "kept_twin_id"]).sort_values("id").reset_index(drop=True)

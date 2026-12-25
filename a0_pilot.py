@@ -8,6 +8,7 @@ and report the water share within 60 m of the crossing (NDWI > 0) next to Landsa
 from __future__ import annotations
 
 import sys
+import threading
 
 import numpy as np
 import pandas as pd
@@ -24,13 +25,16 @@ HALF = 150  # metres: chip half-width
 R_WATER = 60  # metres: radius for water share
 
 _CATALOG: pystac_client.Client | None = None
+_CATALOG_LOCK = threading.Lock()
 
 
 def get_catalog() -> pystac_client.Client:
-    """Lazily open the Planetary Computer STAC catalog."""
+    """Lazily open the Planetary Computer STAC catalog (thread-safe)."""
     global _CATALOG
     if _CATALOG is None:
-        _CATALOG = pystac_client.Client.open(STAC_URL, modifier=pc.sign_inplace)
+        with _CATALOG_LOCK:
+            if _CATALOG is None:
+                _CATALOG = pystac_client.Client.open(STAC_URL, modifier=pc.sign_inplace)
     return _CATALOG
 
 
@@ -40,16 +44,31 @@ def compute_ndwi_water_share(
     res: float,
     radius_m: float = R_WATER,
 ) -> float:
-    """Compute share of pixels within radius_m of chip center with NDWI > 0."""
+    """Compute share of valid pixels within radius_m of chip center with NDWI > 0.
+
+    Pixel coordinates are measured from the exact geometric center ``((h - 1) / 2, (w - 1) / 2)``
+    so circular masks are symmetric. Non-finite pixels and boundless fill pixels where both bands
+    are non-positive are excluded from the denominator.
+    """
+    if res <= 0:
+        raise ValueError(f"Pixel resolution must be positive, got {res}")
+    if radius_m < 0:
+        raise ValueError(f"Radius must be non-negative, got {radius_m}")
     g = np.asarray(green, dtype="float32")
     n = np.asarray(nir, dtype="float32")
-    ndwi = (g - n) / np.maximum(g + n, 1.0)
-    h, w = ndwi.shape
-    yy, xx = np.mgrid[0:h, 0:w]
-    mask = ((yy - h / 2) ** 2 + (xx - w / 2) ** 2) * (res**2) <= radius_m**2
-    if not mask.any():
+    if g.shape != n.shape or g.ndim != 2:
+        raise ValueError(f"Expected matching 2D green/nir arrays, got {g.shape} vs {n.shape}")
+    h, w = g.shape
+    if h == 0 or w == 0:
         return 0.0
-    return round(float((ndwi[mask] > 0).mean()), 3)
+    yy, xx = np.mgrid[0:h, 0:w]
+    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+    in_radius = ((yy - cy) ** 2 + (xx - cx) ** 2) * (res**2) <= radius_m**2
+    valid = in_radius & np.isfinite(g) & np.isfinite(n) & ((g > 0) | (n > 0))
+    if not valid.any():
+        return 0.0
+    ndwi = (g[valid] - n[valid]) / np.maximum(g[valid] + n[valid], 1.0)
+    return round(float((ndwi > 0).mean()), 3)
 
 
 def chip(item, band: str, lon: float, lat: float) -> tuple[np.ndarray, float]:

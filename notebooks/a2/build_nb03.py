@@ -177,7 +177,11 @@ for i in range(len(q)):
     vv = X[i][0]
     v = (Y[i] >= 0) & (vv > -50)
     t = Y[i] == 1
-    po = (vv < threshold_otsu(vv[v])) & v
+    vals = vv[v]
+    if vals.size == 0:
+        continue
+    th = float(threshold_otsu(vals)) if np.unique(vals).size >= 2 else -18.0
+    po = (vv < th) & v
     oI += (po & t & v).sum()
     oU += ((po | t) & v).sum()
 OTSU = oI / oU
@@ -215,7 +219,7 @@ def aug(x, y):
 
 def loss_fn(lg, y):
     m = (y >= 0).float()
-    t = y.clamp(min=0).float()
+    t = (y == 1).float()
     lg = lg[:, 0]
     bce = (F.binary_cross_entropy_with_logits(lg, t, reduction='none') * m).sum() / m.sum().clamp(min=1)
     p = torch.sigmoid(lg) * m
@@ -223,12 +227,15 @@ def loss_fn(lg, y):
 
 
 def folds(split):
-    g = q.id.str.extract(r'_(T\\d\\d[A-Z]{3})_')[0] if split == 'tile' else q.id.str[3:11]  # S2 tile, or S2 date
+    pat = r'_(T\\d\\d[A-Z]{3})_' if split == 'tile' else r'^BD_(\\d{8})_'  # S2 tile, or S2 date
+    g = q.id.str.extract(pat)[0]
+    assert not g.isna().any(), f'Malformed chip IDs for split={split}'
+    ordered = sorted(g.value_counts().items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
     fold, load_ = {}, [0, 0]
-    for k, n in g.value_counts().items():
+    for k, n in ordered:
         j = int(np.argmin(load_))
         fold[k] = j
-        load_[j] += n  # greedy balance
+        load_[j] += int(n)  # deterministic greedy balance
     return g.map(fold).values, g.nunique()
 
 

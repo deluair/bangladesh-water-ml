@@ -4,7 +4,44 @@ version = "0.2.0"
 description = "Open Sentinel-2 border-river verification and Sentinel-1 radar flood segmentation for Bangladesh"
 readme = "README.md"
 license = { file = "LICENSE" }
+authors = [{ name = "Md Deluair Hossen" }]
 requires-python = ">=3.9"
+keywords = ["remote-sensing", "sentinel-1", "sentinel-2", "sar", "flood-mapping", "bangladesh", "hydrology"]
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+geo = [
+    "geopandas>=0.14",
+    "planetary-computer>=1.0",
+    "pystac-client>=0.7",
+    "rasterio>=1.3",
+    "shapely>=2.0",
+]
+ml = [
+    "pillow>=10.0",
+    "scikit-image>=0.22",
+    "segmentation-models-pytorch>=0.3.3",
+    "torch>=2.1",
+]
+notebooks = [
+    "folium>=0.15",
+    "nbformat>=5.9",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+all = [
+    "bangladesh-water-ml[geo,ml,notebooks]",
+]
+
+[project.urls]
+Repository = "https://github.com/deluair/bangladesh-water-ml"
+Releases = "https://github.com/deluair/bangladesh-water-ml/releases"
 
 [tool.ruff]
 target-version = "py39"
@@ -25,5 +62,6 @@ ignore = [
 "notebooks/*.ipynb" = ["E402", "F821", "B023", "SIM115"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q"

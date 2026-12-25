@@ -89,26 +89,33 @@ def build_chip_arrays(
     vh: np.ndarray,
 ) -> dict:
     """Compute S1 dB bands, MNDWI/SCL water labels (-1/0/1), quality flags, and band tier."""
+    bands = (b02, b03, b04, b08, b11, scl, vv, vh)
+    ref_shape = np.asarray(b02).shape
+    if len(ref_shape) != 2 or any(np.asarray(arr).shape != ref_shape for arr in bands):
+        raise ValueError(f"All chip arrays must share one 2D shape; got {[np.asarray(a).shape for a in bands]}")
+
     s2_nodata = (
         (b02 <= 0)
-        | np.isnan(b02)
+        | ~np.isfinite(b02)
         | (b03 <= 0)
-        | np.isnan(b03)
+        | ~np.isfinite(b03)
         | (b04 <= 0)
-        | np.isnan(b04)
+        | ~np.isfinite(b04)
         | (b08 <= 0)
-        | np.isnan(b08)
+        | ~np.isfinite(b08)
         | (b11 <= 0)
-        | np.isnan(b11)
+        | ~np.isfinite(b11)
     )
-    scl_int = np.nan_to_num(scl, nan=0).astype(int)
+    scl_int = np.where(np.isfinite(scl), scl, 0).astype(int)
     scl_bad = np.isin(scl_int, list(NODATA_SCL))
 
     with np.errstate(invalid="ignore", divide="ignore"):
-        vv_db = (10 * np.log10(np.where(vv > 0, vv, np.nan))).astype("float32")
-        vh_db = (10 * np.log10(np.where(vh > 0, vh, np.nan))).astype("float32")
+        vv_pos = np.where(np.isfinite(vv) & (vv > 0), vv, np.nan)
+        vh_pos = np.where(np.isfinite(vh) & (vh > 0), vh, np.nan)
+        vv_db = (10 * np.log10(vv_pos)).astype("float32")
+        vh_db = (10 * np.log10(vh_pos)).astype("float32")
 
-    s1_nan = np.isnan(vv_db) | np.isnan(vh_db)
+    s1_nan = ~np.isfinite(vv_db) | ~np.isfinite(vh_db)
     s1_valid_frac = 1.0 - (s1_nan.sum() / s1_nan.size)
     if s1_valid_frac < 0.99:
         return {"skip_reason": "s1_invalid", "s1_valid_frac": float(s1_valid_frac)}
@@ -277,8 +284,10 @@ def main() -> None:
 
                 is_high = res["band"] == "high"
                 if is_high and kept_high >= MAX_TOTAL_HIGH:
+                    skip_reasons["cap_high"] = skip_reasons.get("cap_high", 0) + 1
                     continue
                 if not is_high and kept_low >= MAX_TOTAL_LOW:
+                    skip_reasons["cap_low"] = skip_reasons.get("cap_low", 0) + 1
                     continue
 
                 chip_id = f"BD_{s2_dt_str}_{p['s2_id']}_{tile_kept}"

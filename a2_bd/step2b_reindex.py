@@ -81,9 +81,16 @@ def reindex_chips(
         valid_n = int((label != -1).sum())
         water_frac = float((label == 1).sum() / valid_n) if valid_n > 0 else float("nan")
         nodata_frac = float((label == -1).sum() / label.size)
-        vv_mean_db = float(np.nanmean(vv))
-        vh_mean_db = float(np.nanmean(vh))
-        band = "low" if 0.005 <= water_frac < 0.03 else "high"
+        vv_finite = vv[np.isfinite(vv)]
+        vh_finite = vh[np.isfinite(vh)]
+        vv_mean_db = float(vv_finite.mean()) if vv_finite.size > 0 else float("nan")
+        vh_mean_db = float(vh_finite.mean()) if vh_finite.size > 0 else float("nan")
+        if 0.005 <= water_frac < 0.03:
+            band = "low"
+        elif 0.03 <= water_frac <= 0.85:
+            band = "high"
+        else:
+            band = "out_of_range"
 
         records.append(
             {

@@ -7,14 +7,22 @@ import pandas as pd
 
 import a1_border_water as a1
 
+SEASON_FIELDS = ("status", "width_m", "scene", "cloud")
+
+
+def _season_needs_retry(series: pd.Series, include_nodata: bool = False) -> pd.Series:
+    s = series.fillna("")
+    mask = s.str.startswith("error")
+    if include_nodata:
+        mask = mask | s.eq("nodata")
+    return mask
+
 
 def select_retry_indices(results: pd.DataFrame, include_nodata: bool = False) -> pd.Index:
     """Return index values of rows needing a retry in dry or monsoon status."""
-    dry = results.dry_status.fillna("")
-    mon = results.monsoon_status.fillna("")
-    mask = dry.str.startswith("error") | mon.str.startswith("error")
-    if include_nodata:
-        mask = mask | dry.eq("nodata") | mon.eq("nodata")
+    mask = _season_needs_retry(results.dry_status, include_nodata) | _season_needs_retry(
+        results.monsoon_status, include_nodata
+    )
     return results.index[mask]
 
 
@@ -25,14 +33,22 @@ def retry_results(
     include_nodata: bool = False,
 ) -> pd.DataFrame:
     out = pd.read_csv(results_path, index_col=0)
-    bad_idx = select_retry_indices(out, include_nodata=include_nodata)
+    dry_bad = _season_needs_retry(out.dry_status, include_nodata)
+    mon_bad = _season_needs_retry(out.monsoon_status, include_nodata)
+    bad_idx = out.index[dry_bad | mon_bad]
     if len(bad_idx) == 0:
         print("No rows require retry.")
         return out
     c = pd.read_csv(crossings_path).loc[bad_idx]
     border, bd = a1.load_border(raw_dir)
-    res = pd.DataFrame([a1.one(r, border, bd) for r in c.itertuples()]).set_index("idx")
-    out.update(res)
+    for r in c.itertuples():
+        seasons = [s for s, flag in (("dry", bool(dry_bad.loc[r.Index])), ("monsoon", bool(mon_bad.loc[r.Index]))) if flag]
+        updated = a1.one(r, border, bd, seasons=seasons)
+        for season in seasons:
+            for field in SEASON_FIELDS:
+                col = f"{season}_{field}"
+                if col in out.columns and col in updated:
+                    out.loc[r.Index, col] = updated[col]
     out.to_csv(results_path, index=True)
     for s in a1.SEASONS:
         print(s, out[f"{s}_status"].value_counts().to_dict())

@@ -43,19 +43,32 @@ def load_kept_frame(qc_csv: str = "qc_decisions.csv", dedupe_csv: str | None = N
 
 def extract_group_key(ids: pd.Series, split: str = "tile") -> pd.Series:
     """Extract Sentinel-2 MGRS tile code or YYYYMMDD acquisition date from chip IDs."""
+    s = ids.astype(str)
     if split == "date":
-        return ids.str[3:11]
-    if split == "tile":
-        return ids.str.extract(r"_(T\d\d[A-Z]{3})_")[0]
-    raise ValueError(f"Unsupported SPLIT={split!r}; expected 'tile' or 'date'")
+        extracted = s.str.extract(r"^BD_(\d{8})_")[0]
+    elif split == "tile":
+        extracted = s.str.extract(r"_(T\d\d[A-Z]{3})_")[0]
+    else:
+        raise ValueError(f"Unsupported SPLIT={split!r}; expected 'tile' or 'date'")
+    if extracted.isna().any():
+        bad = s[extracted.isna()].tolist()[:5]
+        raise ValueError(f"Failed to extract {split!r} group key from chip IDs: {bad}")
+    return extracted
 
 
 def assign_greedy_folds(groups: pd.Series, n_folds: int = 2) -> pd.Series:
-    """Assign each group to the least-loaded fold in descending order of group size."""
-    counts = groups.groupby(groups).size().sort_values(ascending=False)
+    """Deterministically assign each group to the least-loaded fold in descending size order."""
+    if n_folds < 2:
+        raise ValueError(f"n_folds must be >= 2, got {n_folds}")
+    if groups.isna().any():
+        raise ValueError("groups contains NaN values")
+    raw_counts = groups.value_counts()
+    if len(raw_counts) < n_folds:
+        raise ValueError(f"Need at least {n_folds} distinct groups, got {len(raw_counts)}")
+    ordered = sorted(raw_counts.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
     fold_map: dict[str, int] = {}
     loads = [0] * n_folds
-    for key, n in counts.items():
+    for key, n in ordered:
         k = int(np.argmin(loads))
         fold_map[key] = k
         loads[k] += int(n)
@@ -87,7 +100,7 @@ def augment_chip(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def loss_fn(lg: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Masked binary cross-entropy plus soft Dice loss, ignoring pixels with label < 0."""
     m = (y >= 0).float()
-    t = y.clamp(min=0).float()
+    t = (y == 1).float()
     lg = lg[:, 0]
     bce = (F.binary_cross_entropy_with_logits(lg, t, reduction="none") * m).sum() / m.sum().clamp(min=1)
     p = torch.sigmoid(lg) * m
@@ -126,8 +139,9 @@ def main() -> None:
     split = os.environ.get("SPLIT", "tile")
     init = os.environ.get("INIT", "s1f11")
     weights_dir = os.environ.get("WEIGHTS", "../models")
+    data_dir = os.environ.get("DATA_DIR", ".")
 
-    q = load_kept_frame("qc_decisions.csv")
+    q = load_kept_frame(os.path.join(data_dir, "qc_decisions.csv"))
     q["group"] = extract_group_key(q.id, split)
     q["fold"] = assign_greedy_folds(q["group"], n_folds=2)
     n_groups = int(q["group"].nunique())
@@ -144,10 +158,17 @@ def main() -> None:
         q.fold.value_counts().sort_index().tolist(),
     )
 
+    chips_dir = os.path.join(data_dir, "chips")
     xs = np.stack(
-        [np.nan_to_num(np.clip(read_tif(f"chips/{i}_S1.tif").astype("float32"), -50, 5), nan=-50.0) for i in q.id]
+        [
+            np.nan_to_num(
+                np.clip(read_tif(os.path.join(chips_dir, f"{i}_S1.tif")).astype("float32"), -50, 5),
+                nan=-50.0,
+            )
+            for i in q.id
+        ]
     )
-    ys = np.stack([read_tif(f"chips/{i}_Label.tif")[0].astype("int64") for i in q.id])
+    ys = np.stack([read_tif(os.path.join(chips_dir, f"{i}_Label.tif"))[0].astype("int64") for i in q.id])
 
     def predict(model, idx):
         model.eval()

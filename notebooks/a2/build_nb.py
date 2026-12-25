@@ -121,7 +121,7 @@ dev = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 def loss_fn(logit, y):
     m = (y >= 0).float()
-    t = y.clamp(min=0).float()
+    t = (y == 1).float()
     logit = logit[:, 0]
     bce = (F.binary_cross_entropy_with_logits(logit, t, reduction='none') * m).sum() / m.sum().clamp(min=1)
     p = torch.sigmoid(logit) * m
@@ -197,7 +197,8 @@ def otsu_counts(pairs):
         vv = read_s1(p)[0]
         y = read_lab(q)
         v = (y >= 0) & (vv > -50)
-        t = threshold_otsu(vv[v]) if v.sum() > 100 else -18.0
+        vals = vv[v]
+        t = float(threshold_otsu(vals)) if (vals.size > 100 and np.unique(vals).size >= 2) else -18.0
         pr = (vv < t) & v
         tr = (y == 1) & v
         i, u = (pr & tr).sum(), (pr | tr).sum()

@@ -333,3 +333,178 @@ def test_bd_finetune_folds_augmentation_and_loss() -> None:
     assert torch.isfinite(loss)
     loss.backward()
     assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_step2_inf_and_shape_validation() -> None:
+    shape = (32, 32)
+    b02 = np.full(shape, 500.0, dtype="float32")
+    b03 = np.full(shape, 500.0, dtype="float32")
+    b04 = np.full(shape, 500.0, dtype="float32")
+    b08 = np.full(shape, 2000.0, dtype="float32")
+    b11 = np.full(shape, 1500.0, dtype="float32")
+    scl = np.full(shape, 4.0, dtype="float32")
+    vv = np.full(shape, 0.1, dtype="float32")
+    vh = np.full(shape, 0.03, dtype="float32")
+    b03[:4, :] = 2000.0
+    b11[:4, :] = 400.0
+
+    # +inf in S1 must be treated as invalid and trigger s1_invalid above 1%
+    vv_inf = vv.copy()
+    vv_inf[:2, :] = np.inf
+    assert step2_chips.build_chip_arrays(b02, b03, b04, b08, b11, scl, vv_inf, vh)["skip_reason"] == "s1_invalid"
+
+    # +inf in S2 optical band must count as nodata_frac
+    b03_inf = b03.copy()
+    b03_inf[:2, :] = np.inf
+    assert step2_chips.build_chip_arrays(b02, b03_inf, b04, b08, b11, scl, vv, vh)["skip_reason"] == "nodata_frac"
+
+    # Mismatched shapes must raise ValueError
+    with pytest.raises(ValueError, match="2D shape"):
+        step2_chips.build_chip_arrays(b02, b03[:16, :16], b04, b08, b11, scl, vv, vh)
+
+
+def test_step2b_out_of_range_and_all_nan_s1(tmp_path: Path) -> None:
+    s2_id = "S2A_MSIL2A_20240912T042701_R133_T46RDN_20240912T094948"
+    chip_id = f"BD_20240912_{s2_id}_0"
+    chips_dir = tmp_path / "chips"
+    s1_nan = np.full((2, 16, 16), np.nan, dtype="float32")
+    lbl_dry = np.zeros((16, 16), dtype="int16")  # 0% water -> out_of_range
+    _write_chip_pair(chips_dir, chip_id, s1_nan, lbl_dry)
+    pairs_path = tmp_path / "pairs.json"
+    pairs_path.write_text(
+        json.dumps(
+            [
+                {
+                    "s2_id": s2_id,
+                    "s1_id": "S1A_TEST",
+                    "s2_datetime": "2024-09-12T04:27:01Z",
+                    "s1_datetime": "2024-09-11T23:48:01Z",
+                    "gap_hours": 4.65,
+                }
+            ]
+        )
+    )
+    df = step2b_reindex.reindex_chips(str(chips_dir), str(pairs_path), str(tmp_path / "index.csv"))
+    assert df.iloc[0]["band"] == "out_of_range"
+    assert np.isnan(df.iloc[0]["vv_mean_db"]) and np.isnan(df.iloc[0]["vh_mean_db"])
+
+
+def test_step2c_dedupe_validation_and_twin_metadata_invariant() -> None:
+    # Empty kept frame returns empty dropped frame cleanly
+    empty_df = pd.DataFrame(columns=["id", "decision"])
+    dropped, stats = step2c_dedupe.find_reprocessed_duplicates(empty_df)
+    assert dropped.empty and stats["final_size"] == 0
+
+    # Malformed chip IDs must raise ValueError instead of silently yielding NaN keys
+    bad_df = pd.DataFrame([{"id": "BD_SHORT_ID", "decision": "keep"}])
+    with pytest.raises(ValueError, match="9 '_'-delimited fields"):
+        step2c_dedupe.find_reprocessed_duplicates(bad_df)
+
+    # Every committed dropped twin must match platform/product/sensing/orbit/tile/chip# with older proc_time
+    dd = pd.read_csv(REPO_ROOT / "a2_bd_v2/dedupe_dropped.csv")
+    for _, r in dd.iterrows():
+        p_drop = r.id.split("_")
+        p_keep = r.kept_twin_id.split("_")
+        assert len(p_drop) == 9 and len(p_keep) == 9
+        assert p_drop[:7] == p_keep[:7] and p_drop[8] == p_keep[8]
+        assert p_drop[7] < p_keep[7]
+
+
+def test_check_pilot_chips_georegistration_and_empty_dir(tmp_path: Path) -> None:
+    # Empty chips directory must fail sanity check instead of silently passing
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    bad_empty = check_pilot_chips.check_chips_dir(str(empty_dir))
+    assert bad_empty and bad_empty[0][1] == ["no_s1_chips_found"]
+
+    # Shape, CRS, transform, and >1% NaN defects must all be caught
+    chips = tmp_path / "mismatch"
+    chips.mkdir()
+    s1_arr = np.full((2, 16, 16), -12.0, dtype="float32")
+    s1_arr[0, :2, :] = np.nan  # 12.5% NaN -> violates s1_valid_frac >= 0.99
+    s1_p = chips / "BD_MM_S1.tif"
+    lbl_p = chips / "BD_MM_Label.tif"
+    with rasterio.open(
+        s1_p,
+        "w",
+        driver="GTiff",
+        dtype="float32",
+        count=2,
+        height=16,
+        width=16,
+        crs=CRS.from_epsg(4326),
+        transform=from_origin(90.0, 24.0, 0.0001, 0.0001),
+    ) as dst:
+        dst.write(s1_arr)
+    with rasterio.open(
+        lbl_p,
+        "w",
+        driver="GTiff",
+        dtype="int16",
+        count=1,
+        height=8,
+        width=8,
+        crs=CRS.from_epsg(32646),
+        transform=from_origin(500000.0, 2600000.0, 10.0, 10.0),
+    ) as dst:
+        dst.write(np.zeros((8, 8), dtype="int16"), 1)
+
+    res = check_pilot_chips.check_chip_pair(str(s1_p), str(lbl_p))
+    joined = " ".join(res["issues"])
+    assert "s1_valid_frac=" in joined
+    assert "shape_mismatch=" in joined
+    assert "crs_mismatch=" in joined
+    assert "transform_mismatch" in joined
+
+
+def test_bd_eval_resolve_chips_dir_and_iou_validation(tmp_path: Path) -> None:
+    sub = tmp_path / "checkset"
+    (sub / "chips").mkdir(parents=True)
+    qc = sub / "qc_decisions.csv"
+    qc.write_text("id,decision\n")
+    assert Path(bd_eval.resolve_chips_dir(str(qc))) == sub / "chips"
+
+    # Empty valid mask returns (0, 0); shape mismatch raises ValueError
+    a = np.ones((4, 4), dtype=bool)
+    assert bd_eval.iou_counts(a, a, np.zeros((4, 4), dtype=bool)) == (0, 0)
+    with pytest.raises(ValueError, match="Mismatched mask shapes"):
+        bd_eval.iou_counts(a, np.ones((2, 2), dtype=bool), a)
+
+
+def test_bd_finetune_validation_determinism_and_loss_edge_cases() -> None:
+    # Malformed chip IDs must fail fast in extract_group_key
+    with pytest.raises(ValueError, match="Failed to extract"):
+        bd_finetune.extract_group_key(pd.Series(["BAD_CHIP_ID"]), "tile")
+    with pytest.raises(ValueError, match="Failed to extract"):
+        bd_finetune.extract_group_key(pd.Series(["BAD_CHIP_ID"]), "date")
+
+    # assign_greedy_folds must be 100% invariant to input row order
+    q2 = bd_finetune.load_kept_frame(str(REPO_ROOT / "a2_bd_v2/qc_decisions.csv"))
+    g_orig = bd_finetune.extract_group_key(q2.id, "tile")
+    f_orig = dict(zip(q2.id, bd_finetune.assign_greedy_folds(g_orig, n_folds=2)))
+    q2_rev = q2.iloc[::-1].reset_index(drop=True)
+    g_rev = bd_finetune.extract_group_key(q2_rev.id, "tile")
+    f_rev = dict(zip(q2_rev.id, bd_finetune.assign_greedy_folds(g_rev, n_folds=2)))
+    assert f_orig == f_rev
+
+    # Validation guards on assign_greedy_folds
+    with pytest.raises(ValueError, match="n_folds"):
+        bd_finetune.assign_greedy_folds(g_orig, n_folds=1)
+    with pytest.raises(ValueError, match="distinct groups"):
+        bd_finetune.assign_greedy_folds(pd.Series(["T46RDN", "T46RDN"]), n_folds=2)
+    with pytest.raises(ValueError, match="NaN"):
+        bd_finetune.assign_greedy_folds(pd.Series(["T46RDN", np.nan]), n_folds=2)
+
+    # All-masked chip (-1 everywhere) must yield finite 0.0 loss with zero gradients
+    logits = torch.zeros((1, 1, 8, 8), requires_grad=True)
+    all_masked = torch.full((1, 8, 8), -1, dtype=torch.int64)
+    loss_m = bd_finetune.loss_fn(logits, all_masked)
+    assert torch.isfinite(loss_m) and loss_m.detach().item() == pytest.approx(0.0)
+    loss_m.backward()
+    assert logits.grad is not None and float(logits.grad.abs().max()) == 0.0
+
+    # Binary target (y == 1) safely ignores any unexpected positive label code > 1
+    lg2 = torch.zeros((1, 1, 4, 4))
+    assert float(bd_finetune.loss_fn(lg2, torch.full((1, 4, 4), 2, dtype=torch.int64))) == pytest.approx(
+        float(bd_finetune.loss_fn(lg2, torch.zeros((1, 4, 4), dtype=torch.int64)))
+    )

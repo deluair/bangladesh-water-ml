@@ -10,6 +10,8 @@ sides of the line. Reports the border-crossing width (water pixels on the border
 from __future__ import annotations
 
 import sys
+import threading
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 
 import geopandas as gpd
@@ -31,13 +33,16 @@ HALF = 500  # metres
 SEARCH_M = 500
 
 _CATALOG: pystac_client.Client | None = None
+_CATALOG_LOCK = threading.Lock()
 
 
 def get_catalog() -> pystac_client.Client:
-    """Lazily open the Planetary Computer STAC catalog."""
+    """Lazily open the Planetary Computer STAC catalog (thread-safe)."""
     global _CATALOG
     if _CATALOG is None:
-        _CATALOG = pystac_client.Client.open(STAC_URL, modifier=pc.sign_inplace)
+        with _CATALOG_LOCK:
+            if _CATALOG is None:
+                _CATALOG = pystac_client.Client.open(STAC_URL, modifier=pc.sign_inplace)
     return _CATALOG
 
 
@@ -86,14 +91,28 @@ def classify_crossing_chip(
 ) -> tuple[str, int]:
     """Evaluate a 10 m B03/B08 chip for a connected water body crossing the border.
 
-    Returns (status, width_m).
+    Returns ``(status, width_m)``. Pixels with missing or non-finite values in either B03 or B08
+    are treated as nodata so missing NIR pixels can never yield false positive ``NDWI = +1``.
+    Confirmed crossings always report width >= 1 pixel (avoiding integer-division truncation to 0 m).
     """
     g = np.asarray(green, dtype="float32")
     n = np.asarray(nir, dtype="float32")
-    if (g == 0).mean() > 0.2:
+    if g.shape != n.shape or g.ndim != 2:
+        raise ValueError(f"Expected matching 2D green/nir arrays, got {g.shape} vs {n.shape}")
+    if g.size == 0:
         return "nodata", 0
 
-    water = ((g - n) / np.maximum(g + n, 1.0)) > 0
+    px_m = float(abs(transform.a))
+    if not np.isfinite(px_m) or px_m <= 0:
+        raise ValueError(f"Invalid pixel size in transform: {px_m}")
+
+    nodata = (g <= 0) | (n <= 0) | ~np.isfinite(g) | ~np.isfinite(n)
+    if float(nodata.mean()) > 0.2:
+        return "nodata", 0
+
+    g_safe = np.where(nodata, 0.0, g)
+    n_safe = np.where(nodata, 0.0, n)
+    water = (~nodata) & (((g_safe - n_safe) / np.maximum(g_safe + n_safe, 1.0)) > 0)
     water = ndimage.binary_opening(water, iterations=1)
     lab, _ = ndimage.label(water)
 
@@ -106,7 +125,7 @@ def classify_crossing_chip(
     if near.is_empty:
         return "border_outside_search", 0
 
-    bline = rasterize([(near.buffer(10), 1)], out_shape=g.shape, transform=transform, fill=0).astype(bool)
+    bline = rasterize([(near.buffer(px_m), 1)], out_shape=g.shape, transform=transform, fill=0).astype(bool)
     inside = rasterize([(bd_geom, 1)], out_shape=g.shape, transform=transform, fill=0).astype(bool)
 
     best_w, confirmed = 0, False
@@ -115,18 +134,30 @@ def classify_crossing_chip(
             continue
         comp = lab == k
         both = (comp & inside & ~bline).any() and (comp & ~inside & ~bline).any()
-        width = int((comp & bline).sum() / 2)  # buffered line is ~2 px thick
         if both:
             confirmed = True
-            best_w = max(best_w, width * 10)
+            # Buffered border line is ~2 px thick; clamp to >= 1 px so a confirmed 1-px touch never rounds to 0 m.
+            width_px = max(1, int((comp & bline).sum() / 2))
+            best_w = max(best_w, int(round(width_px * px_m)))
 
     return ("confirmed" if confirmed else "no_water_crossing"), best_w
 
 
-def one(r, border: gpd.GeoSeries, bd: gpd.GeoSeries, catalog: pystac_client.Client | None = None) -> dict:
-    out = {"idx": r.Index}
+def one(
+    r,
+    border: gpd.GeoSeries,
+    bd: gpd.GeoSeries,
+    catalog: pystac_client.Client | None = None,
+    seasons: Iterable[str] | None = None,
+) -> dict:
+    out: dict = {"idx": r.Index}
     pt = gpd.GeoSeries([Point(r.lon, r.lat)], crs=4326)
-    for season, (win, cloud) in SEASONS.items():
+    target_seasons = list(seasons) if seasons is not None else list(SEASONS)
+    for season in target_seasons:
+        win, cloud = SEASONS[season]
+        out[f"{season}_width_m"] = np.nan
+        out[f"{season}_scene"] = np.nan
+        out[f"{season}_cloud"] = np.nan
         try:
             it = scene(r.lon, r.lat, win, cloud, catalog=catalog)
             if it is None:

@@ -6,8 +6,12 @@ import sys
 import pandas as pd
 
 
+def _safe_median(series: pd.Series) -> float:
+    return float(series.median()) if len(series) > 0 else float("nan")
+
+
 def summarize_a1(results_path: str = "a1_results.csv") -> dict:
-    """Compute aggregate A1 crossing, river, JRC GSW, width, and division statistics."""
+    """Compute aggregate A1 crossing, river, JRC GSW, direction, Strahler, width, and division statistics."""
     d = pd.read_csv(results_path)
     dry_errors = int(d.dry_status.fillna("").str.startswith("error").sum())
     mon_errors = int(d.monsoon_status.fillna("").str.startswith("error").sum())
@@ -16,6 +20,7 @@ def summarize_a1(results_path: str = "a1_results.csv") -> dict:
 
     for s in ("dry", "monsoon"):
         d[f"{s}_c"] = d[f"{s}_status"].eq("confirmed")
+    d["both_c"] = d["dry_c"] & d["monsoon_c"]
     d["any_c"] = d["dry_c"] | d["monsoon_c"]
 
     g = d.groupby("RIVER_ID").agg(
@@ -27,6 +32,22 @@ def summarize_a1(results_path: str = "a1_results.csv") -> dict:
     )
     g["cls"] = pd.cut(g.occ, [-1, 9.999, 49.999, 101], labels=["<10", "10-49", ">=50"])
 
+    direction_table = d.groupby("direction").agg(
+        total=("HYRIV_ID", "count"),
+        dry_c=("dry_c", "sum"),
+        monsoon_c=("monsoon_c", "sum"),
+        either_c=("any_c", "sum"),
+    )
+    direction_table["either_rate"] = (direction_table["either_c"] / direction_table["total"]).round(3)
+
+    strahler_table = d.groupby("ORD_STRA").agg(
+        total=("HYRIV_ID", "count"),
+        dry_c=("dry_c", "sum"),
+        monsoon_c=("monsoon_c", "sum"),
+        either_c=("any_c", "sum"),
+    )
+    strahler_table["either_rate"] = (strahler_table["either_c"] / strahler_table["total"]).round(3)
+
     return {
         "crossings_total": len(d),
         "errors_dry": dry_errors,
@@ -35,15 +56,22 @@ def summarize_a1(results_path: str = "a1_results.csv") -> dict:
         "nodata_monsoon": mon_nodata,
         "crossings_dry_confirmed": int(d.dry_c.sum()),
         "crossings_monsoon_confirmed": int(d.monsoon_c.sum()),
+        "crossings_both_confirmed": int(d.both_c.sum()),
+        "crossings_dry_only": int((d.dry_c & ~d.monsoon_c).sum()),
+        "crossings_monsoon_only": int((~d.dry_c & d.monsoon_c).sum()),
         "crossings_either_confirmed": int(d.any_c.sum()),
         "rivers_total": len(g),
         "rivers_dry_confirmed": int(g.dry.sum()),
         "rivers_monsoon_confirmed": int(g.mon.sum()),
         "rivers_either_confirmed": int(g.anyc.sum()),
-        "median_width_dry_m": float(d.loc[d.dry_c, "dry_width_m"].median()),
-        "median_width_monsoon_m": float(d.loc[d.monsoon_c, "monsoon_width_m"].median()),
+        "median_width_dry_m": _safe_median(d.loc[d.dry_c, "dry_width_m"]),
+        "median_width_monsoon_m": _safe_median(d.loc[d.monsoon_c, "monsoon_width_m"]),
+        "confirmed_zero_width_dry": int((d.dry_c & d["dry_width_m"].eq(0)).sum()),
+        "confirmed_zero_width_monsoon": int((d.monsoon_c & d["monsoon_width_m"].eq(0)).sum()),
         "gsw_table": g.groupby("cls", observed=True)[["dry", "mon", "anyc"]].agg(["sum", "count"]),
         "division_table": d.groupby("division")[["dry_c", "monsoon_c"]].sum(),
+        "direction_table": direction_table,
+        "strahler_table": strahler_table,
     }
 
 
@@ -64,13 +92,17 @@ def main() -> None:
     )
     print(s["gsw_table"])
     print(
-        "crossings confirmed dry/monsoon/either:",
+        "crossings confirmed dry/monsoon/both/either:",
         s["crossings_dry_confirmed"],
         s["crossings_monsoon_confirmed"],
+        s["crossings_both_confirmed"],
         s["crossings_either_confirmed"],
     )
     print("median width m dry/mon:", s["median_width_dry_m"], s["median_width_monsoon_m"])
-    print(s["division_table"])
+    print("confirmed zero-width edge cases dry/mon:", s["confirmed_zero_width_dry"], s["confirmed_zero_width_monsoon"])
+    print("\nBy direction:\n", s["direction_table"])
+    print("\nBy Strahler order:\n", s["strahler_table"])
+    print("\nBy division:\n", s["division_table"])
 
 
 if __name__ == "__main__":

@@ -45,6 +45,36 @@ def test_a0_compute_ndwi_water_share() -> None:
     assert a0_pilot.compute_ndwi_water_share(g, n, res=10.0, radius_m=60.0) == 0.0
 
 
+def test_a0_symmetry_nodata_and_validation() -> None:
+    # Flipping a symmetric half-water chip must yield the exact same water share (centered grid)
+    g = np.full((30, 30), 500.0, dtype="float32")
+    n = np.full((30, 30), 2000.0, dtype="float32")
+    g[:, :15] = 2000.0
+    n[:, :15] = 400.0
+    share_left = a0_pilot.compute_ndwi_water_share(g, n, res=10.0, radius_m=60.0)
+    share_right = a0_pilot.compute_ndwi_water_share(g[:, ::-1], n[:, ::-1], res=10.0, radius_m=60.0)
+    share_top = a0_pilot.compute_ndwi_water_share(g.T, n.T, res=10.0, radius_m=60.0)
+    assert share_left == pytest.approx(0.5)
+    assert share_left == share_right == share_top
+
+    # Boundless fill (0, 0) and NaN pixels must be excluded from the denominator, not dilute share
+    g_pad = np.full((30, 30), 2000.0, dtype="float32")
+    n_pad = np.full((30, 30), 400.0, dtype="float32")
+    g_pad[:, :15] = 0.0
+    n_pad[:, :15] = 0.0
+    g_pad[15, 15] = np.nan
+    assert a0_pilot.compute_ndwi_water_share(g_pad, n_pad, res=10.0, radius_m=60.0) == 1.0
+
+    # Empty 2D chip returns 0.0; invalid inputs raise ValueError
+    assert a0_pilot.compute_ndwi_water_share(np.empty((0, 0)), np.empty((0, 0)), res=10.0) == 0.0
+    with pytest.raises(ValueError, match="positive"):
+        a0_pilot.compute_ndwi_water_share(g, n, res=0.0)
+    with pytest.raises(ValueError, match="non-negative"):
+        a0_pilot.compute_ndwi_water_share(g, n, res=10.0, radius_m=-1.0)
+    with pytest.raises(ValueError, match="2D"):
+        a0_pilot.compute_ndwi_water_share(g, n[:10, :10], res=10.0)
+
+
 def _synthetic_chip_grid():
     # 100x100 chip at 10 m resolution centered at (500, 500) -> x in [0, 1000], y in [0, 1000]
     transform = from_origin(0.0, 1000.0, 10.0, 10.0)
@@ -103,6 +133,100 @@ def test_a1_classify_crossing_nodata_and_border_bounds() -> None:
         0,
     )
 
+    # Empty array returns nodata; shape mismatch raises ValueError
+    assert a1_border_water.classify_crossing_chip(
+        np.empty((0, 0), dtype="float32"), np.empty((0, 0), dtype="float32"), transform, border, bd, center
+    ) == ("nodata", 0)
+    with pytest.raises(ValueError, match="2D"):
+        a1_border_water.classify_crossing_chip(g_valid, n_valid[:10, :10], transform, border, bd, center)
+
+
+def test_a1_missing_nir_never_yields_false_water() -> None:
+    transform, center, border, bd = _synthetic_chip_grid()
+    # >20% missing NIR (0 or NaN) while B03 > 0 must return nodata, never fake NDWI=+1 water
+    g = np.full((100, 100), 1200.0, dtype="float32")
+    n = np.full((100, 100), 2400.0, dtype="float32")
+    n[:25, :] = 0.0
+    assert a1_border_water.classify_crossing_chip(g, n, transform, border, bd, center) == ("nodata", 0)
+
+    # <20% missing NIR straddling the border must be masked out and not trigger confirmed crossing
+    n2 = np.full((100, 100), 2400.0, dtype="float32")
+    n2[45:55, 20:80] = 0.0  # 6% of chip
+    n2[47:50, 48:52] = np.nan
+    assert a1_border_water.classify_crossing_chip(g, n2, transform, border, bd, center) == ("no_water_crossing", 0)
+
+
+def test_a1_confirmed_narrow_crossing_never_zero_width_and_scales_resolution() -> None:
+    transform, center, border, bd = _synthetic_chip_grid()
+    g = np.full((100, 100), 600.0, dtype="float32")
+    n = np.full((100, 100), 2200.0, dtype="float32")
+    # Narrow 3-px channel survives 3x3 cross binary_opening and crosses border
+    g[49:52, 30:70] = 2400.0
+    n[49:52, 30:70] = 400.0
+    status, width_m = a1_border_water.classify_crossing_chip(g, n, transform, border, bd, center)
+    assert status == "confirmed"
+    assert width_m >= 10
+
+    # At 20 m resolution (50x50 chip covering 1000 m), width scales with transform resolution
+    tr20 = from_origin(0.0, 1000.0, 20.0, 20.0)
+    g20 = np.full((50, 50), 600.0, dtype="float32")
+    n20 = np.full((50, 50), 2200.0, dtype="float32")
+    g20[23:27, 10:40] = 2400.0
+    n20[23:27, 10:40] = 400.0
+    status20, width20 = a1_border_water.classify_crossing_chip(g20, n20, tr20, border, bd, center)
+    assert status20 == "confirmed"
+    assert width20 >= 20 and width20 % 20 == 0
+
+
+def test_a1_retry_partial_season_preserves_valid_and_clears_stale_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crossings = pd.DataFrame(
+        {"HYRIV_ID": [1, 2], "RIVER_ID": [10, 20], "lon": [90.0, 90.1], "lat": [25.0, 25.1]},
+        index=[0, 1],
+    )
+    results = crossings.assign(
+        dry_status=["confirmed", "confirmed"],
+        dry_width_m=[120.0, 80.0],
+        dry_scene=["S2_DRY_0", "S2_DRY_1"],
+        dry_cloud=[1.2, 2.3],
+        monsoon_status=["confirmed", "error:TimeoutError"],
+        monsoon_width_m=[200.0, 50.0],
+        monsoon_scene=["S2_MON_0", "STALE_SCENE"],
+        monsoon_cloud=[5.0, 9.9],
+    )
+    c_csv = tmp_path / "crossings.csv"
+    r_csv = tmp_path / "results.csv"
+    crossings.to_csv(c_csv, index=False)
+    results.to_csv(r_csv, index=True)
+
+    seen_seasons: list[list[str]] = []
+
+    def fake_one(r, border, bd, catalog=None, seasons=None):
+        seen_seasons.append(list(seasons))
+        return {
+            "idx": r.Index,
+            "monsoon_status": "nodata",
+            "monsoon_width_m": np.nan,
+            "monsoon_scene": np.nan,
+            "monsoon_cloud": np.nan,
+        }
+
+    monkeypatch.setattr(a1_border_water, "load_border", lambda _raw: (None, None))
+    monkeypatch.setattr(a1_border_water, "one", fake_one)
+
+    out = a1_retry.retry_results("unused_raw", results_path=str(r_csv), crossings_path=str(c_csv))
+    assert seen_seasons == [["monsoon"]]
+    # Already-valid dry season on row 1 must be preserved untouched
+    assert out.loc[1, "dry_status"] == "confirmed"
+    assert out.loc[1, "dry_width_m"] == 80.0
+    assert out.loc[1, "dry_scene"] == "S2_DRY_1"
+    # Retried monsoon season updated to nodata and stale metadata cleared
+    assert out.loc[1, "monsoon_status"] == "nodata"
+    assert pd.isna(out.loc[1, "monsoon_width_m"])
+    assert pd.isna(out.loc[1, "monsoon_scene"])
+    assert pd.isna(out.loc[1, "monsoon_cloud"])
+
 
 def test_a1_retry_selection_and_noop(tmp_path: Path) -> None:
     df = pd.DataFrame(
@@ -132,13 +256,23 @@ def test_a1_summary_matches_committed_results() -> None:
     assert s["nodata_monsoon"] == 5
     assert s["crossings_dry_confirmed"] == 257
     assert s["crossings_monsoon_confirmed"] == 371
+    assert s["crossings_both_confirmed"] == 223
+    assert s["crossings_dry_only"] == 34
+    assert s["crossings_monsoon_only"] == 148
     assert s["crossings_either_confirmed"] == 405
+    assert s["crossings_dry_only"] + s["crossings_monsoon_only"] + s["crossings_both_confirmed"] == 405
     assert s["rivers_total"] == 624
     assert s["rivers_dry_confirmed"] == 105
     assert s["rivers_monsoon_confirmed"] == 147
     assert s["rivers_either_confirmed"] == 157
     assert s["median_width_dry_m"] == pytest.approx(160.0)
     assert s["median_width_monsoon_m"] == pytest.approx(220.0)
+    assert s["confirmed_zero_width_dry"] == 0
+    assert s["confirmed_zero_width_monsoon"] == 1
+    assert int(s["direction_table"].loc["into_BD", "either_c"]) == 218
+    assert int(s["direction_table"].loc["out_of_BD", "either_c"]) == 187
+    assert int(s["strahler_table"].loc[6, "either_c"]) == 38
+    assert int(s["strahler_table"].loc[8, "either_c"]) == 10
     assert int(s["division_table"].loc["Rangpur", "dry_c"]) == 82
     assert int(s["division_table"].loc["Rangpur", "monsoon_c"]) == 118
     assert int(s["division_table"].loc["Sylhet", "dry_c"]) == 77

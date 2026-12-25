@@ -140,6 +140,8 @@ def test_notebooks_are_valid_and_builders_work() -> None:
     for p in nb_files:
         nb = nbformat.read(p, as_version=4)
         assert len(nb.cells) >= 6
+        # Every cell must have an explicit nbformat 4.5 id field (no MissingIDFieldWarning)
+        assert all(bool(c.get("id")) for c in nb.cells), f"Missing cell id in {p.name}"
         # Must also round-trip cleanly as strict JSON
         json.loads(p.read_text(encoding="utf-8"))
 
@@ -155,3 +157,93 @@ def test_notebooks_are_valid_and_builders_work() -> None:
     assert len(nb03_v2.cells) == 8
     assert "dedupe_dropped.csv" in "".join(nb03_v2.cells[3].source)
     assert "dedupe_dropped.csv" not in "".join(nb03_v1.cells[3].source)
+
+    # Committed unexecuted notebooks must match their builder scripts cell-for-cell
+    for path_str, generated in [
+        ("notebooks/02_flood_radar_unet.ipynb", nb02),
+        ("notebooks/03b_bangladesh_checkset_v2_finetune.ipynb", nb03_v2),
+    ]:
+        disk = json.loads((REPO_ROOT / path_str).read_text(encoding="utf-8"))
+        gen = json.loads(json.dumps(generated))
+        disk_src = ["".join(c["source"]) if isinstance(c["source"], list) else c["source"] for c in disk["cells"]]
+        gen_src = ["".join(c["source"]) if isinstance(c["source"], list) else c["source"] for c in gen["cells"]]
+        assert disk_src == gen_src, f"{path_str} drifted from its builder script"
+
+
+def test_a2_summary_reproduces_metrics_regimes_and_cluster_inference() -> None:
+    import a2_summary
+
+    s = a2_summary.summarize_a2(REPO_ROOT)
+
+    # Check-set metadata and exact gap_hours bounds
+    assert s["v1_meta"]["final_chips"] == 61
+    assert s["v2_meta"]["final_chips"] == 295
+    assert s["v2_meta"]["gap_hours_all"][0] == pytest.approx(4.480242, abs=1e-4)
+    assert s["v2_meta"]["gap_hours_final"][0] == pytest.approx(4.493362, abs=1e-4)
+    assert s["v2_meta"]["gap_hours_final"][1] == pytest.approx(19.539251, abs=1e-4)
+
+    # Backscatter calibration shift on land-dominated (low-water) chips vs Sen1Floods11 MU
+    assert s["v1_meta"]["vv_shift_land_db"] == pytest.approx(3.81, abs=0.02)
+    assert s["v1_meta"]["vh_shift_land_db"] == pytest.approx(4.20, abs=0.02)
+    assert s["v2_meta"]["vv_shift_land_db"] == pytest.approx(3.48, abs=0.02)
+    assert s["v2_meta"]["vh_shift_land_db"] == pytest.approx(3.86, abs=0.02)
+
+    # Water-regime stratification: Otsu collapses on low-water chips; fine-tuning lifts both bands
+    assert s["v2_otsu_by_band_295"]["high"] == pytest.approx(0.522, abs=0.001)
+    assert s["v2_otsu_by_band_295"]["low"] == pytest.approx(0.023, abs=0.001)
+    assert s["v2_finetune"]["tile_s1f11"]["by_band_295"]["high"] == pytest.approx(0.804, abs=0.001)
+    assert s["v2_finetune"]["tile_s1f11"]["by_band_295"]["low"] == pytest.approx(0.298, abs=0.001)
+    assert s["v1_finetune"]["tile_s1f11"]["by_band"]["low"] == pytest.approx(0.315, abs=0.001)
+    assert s["v1_finetune"]["tile_imagenet"]["by_band"]["low"] == pytest.approx(0.173, abs=0.001)
+
+    # Cluster-level paired inference across 27 MGRS tiles and 36 acquisition dates
+    ct_tile = s["v2_cluster_tests"]["tile"]
+    ct_date = s["v2_cluster_tests"]["date"]
+    assert ct_tile["n_clusters"] == 27 and ct_tile["s1f11_beats_otsu"] == 27
+    assert ct_tile["mean_diff_vs_otsu"] == pytest.approx(0.283, abs=0.002)
+    assert ct_tile["p_vs_otsu"] < 1e-9
+    assert ct_tile["p_s1f11_vs_imagenet"] > 0.5
+    assert ct_date["n_clusters"] == 36 and ct_date["s1f11_beats_otsu"] == 34
+    assert ct_date["mean_diff_vs_otsu"] == pytest.approx(0.255, abs=0.002)
+    assert ct_date["p_vs_otsu"] < 1e-9
+    assert ct_date["p_s1f11_vs_imagenet"] > 0.1
+
+
+def test_scan_stats_and_table_mathematical_invariants() -> None:
+    # A1 results table must share exact 11 crossing metadata columns with data/crossings.csv
+    cr = pd.read_csv(REPO_ROOT / "data/crossings.csv")
+    a1 = pd.read_csv(REPO_ROOT / "a1_results.csv", index_col=0)
+    assert len(cr) == len(a1) == 1675
+    for col in cr.columns:
+        pd.testing.assert_series_equal(cr[col], a1[col], check_names=True)
+
+    # Scan stats must reconcile with committed index.csv chip counts
+    for folder, expect_zero_diff in [("a2_bd", True), ("a2_bd_v2", False)]:
+        st = json.loads((REPO_ROOT / folder / "scan_stats.json").read_text(encoding="utf-8"))
+        idx = pd.read_csv(REPO_ROOT / folder / "index.csv")
+        assert st["kept_high"] + st["kept_low"] == len(idx)
+        assert idx.band.value_counts().to_dict() == {"high": st["kept_high"], "low": st["kept_low"]}
+        window_skips = sum(v for k, v in st["skip_reasons"].items() if k != "no_overlap_bd")
+        diff = st["window_scan_count"] - (window_skips + st["kept_high"] + st["kept_low"])
+        if expect_zero_diff:
+            assert diff == 0
+        else:
+            # In v2, 345 valid low-water windows hit MAX_TOTAL_LOW=40 prior to cap_low logging
+            assert diff == 345
+
+    # Every committed fine-tuning and v2 zero-shot CSV must satisfy 0 <= I <= U and unique keys
+    for folder in ("a2_bd", "a2_bd_v2"):
+        for name in ("tile_s1f11", "date_s1f11", "tile_imagenet", "date_imagenet"):
+            df = pd.read_csv(REPO_ROOT / folder / f"bd_finetune_results_{name}.csv")
+            assert (df["I"] >= 0).all() and (df["U"] >= df["I"]).all()
+            assert not df.duplicated(subset=["seed", "id"]).any()
+    for fname in (
+        "bd_eval_robust_s20260927.csv",
+        "bd_eval_robust_s1.csv",
+        "bd_eval_robust_s2.csv",
+        "bd_eval_l4_model.csv",
+    ):
+        df = pd.read_csv(REPO_ROOT / "a2_bd_v2" / fname)
+        assert (df["unet_I"] >= 0).all() and (df["unet_U"] >= df["unet_I"]).all()
+        assert (df["otsu_I"] >= 0).all() and (df["otsu_U"] >= df["otsu_I"]).all()
+        assert not df["id"].duplicated().any()

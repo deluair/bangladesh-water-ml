@@ -34,7 +34,7 @@ Two rows sharing (field 4, field 6, field 8) but differing in field 7 are the sa
 | 295 deduplicated check-set chips | 323 QC-kept − 28 deduped | `a2_bd_v2/dedupe_dropped.csv` |
 | 27 tiles, 36 dates | check-set chips (295) | distinct tile codes 27; distinct dates 36 (unchanged by dedupe) |
 | 88.26°E to 92.27°E, 21.59°N to 26.28°N | `a2_bd_v2/index.csv` `lon_center`, `lat_center` | min/max across the 295 check-set chips, 2 decimals (unchanged by dedupe) |
-| 4.5 to 19.5 hours | `a2_bd_v2/index.csv` `gap_hours` | min 4.4934, max 19.5393 across the 295 check-set chips (4.4841–19.5393 across all 358) |
+| 4.5 to 19.5 hours | `a2_bd_v2/index.csv` `gap_hours` | min 4.4934, max 19.5393 across the 295 check-set chips (4.4802–19.5393 across all 358) |
 | 292 high, 31 low (323 QC-kept); 264 high, 31 low (295 deduped) | `a2_bd_v2/index.csv` `band` | all 28 dropped duplicates are `high` band |
 | 2019 to 2023 | `a2_bd_v2/index.csv` `s2_datetime`; `a2_bd_v2/step1_search.py` `WINDOWS` | 295 check-set chips per year: 2019: 98, 2020: 21, 2021: 26, 2022: 105, 2023: 45 |
 | 611 MB, sha256 `7bb45763…39af` | release asset `bd_s1_water_checkset_v2.tar.gz` | 611,004,939 bytes; `shasum -a 256` |
@@ -90,3 +90,19 @@ release tarball automatically excludes `dedupe_dropped.csv` before fold assignme
   - `date / s1f11`: **0.823 ± 0.009**
   - `tile / imagenet`: **0.820 ± 0.004**
   - `date / imagenet`: **0.801 ± 0.021**
+
+## Water-regime stratification & cluster-level inference (`a2_summary.py`)
+
+All numbers below are reproduced offline by `python3 a2_summary.py` directly from `a2_bd/` and `a2_bd_v2/` CSVs (standard deviations use `ddof=1`).
+
+* **Backscatter calibration shift on land-dominated (`low`-band, 0.5–3% water) chips vs Sen1Floods11 hand-train `MU` (`-11.19 dB VV`, `-17.90 dB VH`):**
+  - Check set v1 (`N = 11` low-band chips): **+3.81 dB VV**, **+4.20 dB VH** (`all 61`: `+1.09 dB VV`, `+1.92 dB VH`).
+  - Check set v2 (`N = 31` low-band chips): **+3.48 dB VV**, **+3.86 dB VH** (`all 295`: `+1.05 dB VV`, `+1.79 dB VH`).
+* **Pooled IoU stratified by water regime (`high`: 3–85% water; `low`: 0.5–3% water):**
+  - v2 Otsu baseline (295 unique): `high` (`N = 264`) **0.522**, `low` (`N = 31`) **0.023** (unimodal histogram failure on land-dominated chips).
+  - v2 fine-tuned (295 unique, 3-seed pooled): `tile / s1f11` **0.804 / 0.298**; `tile / imagenet` **0.800 / 0.301**; `date / s1f11` **0.807 / 0.298**; `date / imagenet` **0.809 / 0.292**.
+  - v1 fine-tuned (61 chips, 3-seed pooled): `tile / s1f11` **0.819 / 0.315** vs `tile / imagenet` **0.821 / 0.173**; `date / s1f11` **0.827 / 0.284** vs `date / imagenet` **0.814 / 0.214**.
+* **Cluster-level paired t-tests on v2 (295 unique chips, `(I, U)` pooled within each held-out cluster):**
+  - Spatial MGRS tiles (`G = 27`): `s1f11` beats Otsu on **27 / 27** tiles (mean gain **+0.283**, `t = 10.34`, `p = 1.06e-10`); `s1f11` vs `imagenet` diff **-0.0007** (`t = -0.16`, `p = 0.875`).
+  - Acquisition dates (`G = 36`): `s1f11` beats Otsu on **34 / 36** dates (mean gain **+0.255**, `t = 8.53`, `p = 4.56e-10`); `s1f11` vs `imagenet` diff **-0.0054** (`t = -1.10`, `p = 0.281`).
+* **Scan accounting (`scan_stats.json`):** In v1, `window_scan_count (1,021) = window_skips (943) + kept (78)` exactly (`diff = 0`). In v2, `window_scan_count (7,558) - (window_skips 6,855 + kept 358) = 345`, reflecting 345 valid low-water windows skipped after `MAX_TOTAL_LOW = 40` was reached (now explicitly logged as `cap_low` in `a2_bd/step2_chips.py`).

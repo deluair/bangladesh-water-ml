@@ -26,6 +26,12 @@ def load_eval_ids(qc_csv: str) -> list[str]:
     return ids
 
 
+def resolve_chips_dir(qc_csv: str) -> str:
+    """Resolve the chips/ directory adjacent to qc_csv (falling back to local ./chips)."""
+    sibling = os.path.join(os.path.dirname(qc_csv) or ".", "chips")
+    return sibling if os.path.isdir(sibling) else "chips"
+
+
 def preprocess_s1(arr: np.ndarray) -> np.ndarray:
     """Clip Sentinel-1 VV/VH dB array to [-50, 5] and fill NaNs with -50.0."""
     return np.nan_to_num(np.clip(arr.astype("float32"), -50.0, 5.0), nan=-50.0)
@@ -38,7 +44,7 @@ def normalize_s1(x: np.ndarray) -> np.ndarray:
 
 def otsu_water_mask(vv: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Compute per-chip Otsu water mask over valid VV pixels (> -50 dB)."""
-    vo = valid & (vv > -50.0)
+    vo = valid & np.isfinite(vv) & (vv > -50.0)
     vals = vv[vo]
     if vals.size == 0:
         return np.zeros_like(vo, dtype=bool), vo
@@ -48,6 +54,8 @@ def otsu_water_mask(vv: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.n
 
 def iou_counts(pred: np.ndarray, target: np.ndarray, valid: np.ndarray) -> tuple[int, int]:
     """Return (intersection, union) pixel counts over valid pixels."""
+    if pred.shape != target.shape or pred.shape != valid.shape:
+        raise ValueError(f"Mismatched mask shapes: {pred.shape}, {target.shape}, {valid.shape}")
     inter = int((pred & target & valid).sum())
     union = int(((pred | target) & valid).sum())
     return inter, union
@@ -74,6 +82,7 @@ def main() -> None:
 
     qc_csv, weights_path, out_csv = sys.argv[1], sys.argv[2], sys.argv[3]
     ids = load_eval_ids(qc_csv)
+    chips_dir = resolve_chips_dir(qc_csv)
 
     m = smp.Unet("resnet34", encoder_weights=None, in_channels=2, classes=1)
     m.load_state_dict(load_state_dict_safe(weights_path))
@@ -82,8 +91,8 @@ def main() -> None:
     rows = []
     tot_i = tot_u = otsu_i = otsu_u = 0
     for i in ids:
-        x = preprocess_s1(read_tif(f"chips/{i}_S1.tif"))
-        y = read_tif(f"chips/{i}_Label.tif")[0]
+        x = preprocess_s1(read_tif(os.path.join(chips_dir, f"{i}_S1.tif")))
+        y = read_tif(os.path.join(chips_dir, f"{i}_Label.tif"))[0]
         with torch.no_grad():
             p = (m(torch.from_numpy(normalize_s1(x)[None]))[0, 0] > 0).numpy()
         v = y >= 0
